@@ -441,46 +441,28 @@ fn test_cleanup_compilation_temp_removes_project_dir() {
 
 fn test_build_v_check_args_single_passes_path_literally() {
 	args := build_v_check_args_single('/tmp/a b/test.v', false)
-	mut expected := v3_compiler_selection_args()
-	expected << ['-check', '-nocolor', '/tmp/a b/test.v']
-	assert args == expected
+	// Exact equality also guards against extra compiler-selection arguments.
+	assert args == ['-check', '-nocolor', '/tmp/a b/test.v']
 	assert '-vls-mode' !in args
 	assert '-json-errors' !in args
-	// At the pinned V3 revision `-w` hides warnings; omission preserves them.
+	// The compiler emits warnings by default; no `-w` here.
 	assert '-w' !in args
-	$if macos || linux {
-		assert '-new-compiler' in args
-	} $else {
-		assert '-new-compiler' !in args
-	}
 }
 
-fn test_build_v_check_args_multifile_uses_v3_compatible_flags() {
+fn test_build_v_check_args_multifile_uses_plain_flags() {
 	args := build_v_check_args_multifile(false)
-	mut expected := v3_compiler_selection_args()
-	expected << ['-check', '-nocolor', '.']
-	assert args == expected
+	assert args == ['-check', '-nocolor', '.']
 	assert '-vls-mode' !in args
 	assert '-json-errors' !in args
-	// V3 reports warnings by default, while `-w` requests compatibility suppression.
 	assert '-w' !in args
-	$if macos || linux {
-		assert '-new-compiler' in args
-	} $else {
-		assert '-new-compiler' !in args
-	}
 }
 
 fn test_build_v_check_args_use_shared_for_library_modules() {
 	single_args := build_v_check_args_single('/tmp/library.v', true)
-	mut expected_single := v3_compiler_selection_args()
-	expected_single << ['-shared', '-check', '-nocolor', '/tmp/library.v']
-	assert single_args == expected_single
+	assert single_args == ['-shared', '-check', '-nocolor', '/tmp/library.v']
 
 	multifile_args := build_v_check_args_multifile(true)
-	mut expected_multifile := v3_compiler_selection_args()
-	expected_multifile << ['-shared', '-check', '-nocolor', '.']
-	assert multifile_args == expected_multifile
+	assert multifile_args == ['-shared', '-check', '-nocolor', '.']
 }
 
 fn test_build_v_check_args_single_no_shell_injection() {
@@ -541,6 +523,7 @@ fn test_compiler_rejects_line_info_detects_a_v_without_the_v1_checker() {
 	// V prints exactly this and exits before doing any work.
 	assert compiler_rejects_line_info('unknown option `-vls-mode`')
 	assert compiler_rejects_line_info('unknown option `-line-info`')
+	assert compiler_rejects_line_info('Unknown argument `-line-info`')
 	assert compiler_rejects_line_info('unknown option `-json-errors`')
 	// A compiler that understands the options answers with its payload instead.
 	assert !compiler_rejects_line_info('{"contents":{"kind":"markdown","value":"fn f()"}}')
@@ -549,16 +532,15 @@ fn test_compiler_rejects_line_info_detects_a_v_without_the_v1_checker() {
 	// A refusal is only recognized as a whole line, so a diagnostic that merely
 	// quotes the message cannot disable compiler-backed lookups for the session.
 	assert !compiler_rejects_line_info('a.v:1:1: error: unknown option `-vls-mode` in flag list')
-	assert compiler_rejects_any_option('unknown option `-old-compiler`', [
-		'-old-compiler',
-	])
-	assert !compiler_rejects_any_option('unknown option `-vls-mode`', ['-old-compiler'])
+	assert compiler_rejects_any_option('unknown option `-nosuchflag`', ['-nosuchflag'])
+	assert !compiler_rejects_any_option('unknown option `-vls-mode`', ['-nosuchflag'])
 }
 
 fn test_compiler_refused_and_stopped_separates_a_dead_end_from_a_recovery() {
 	// A launcher with no answer prints its refusal and exits.
 	assert compiler_refused_and_stopped('unknown option `-vls-mode`')
 	assert compiler_refused_and_stopped('unknown option `-vls-mode`\n\n')
+	assert compiler_refused_and_stopped('Unknown argument `-line-info`')
 	// One that reruns the request against a compatibility compiler says more,
 	// even when that rerun finds nothing to report.
 	assert !compiler_refused_and_stopped('unknown option `-vls-mode`\nV compilation failed (compiler_error); retrying with `/v1_fallback`.')
@@ -579,9 +561,6 @@ fn test_compiler_lacks_compatibility_compiler_detects_every_launcher_refusal() {
 	// the lookups, and this test has to hold either side of that change.
 	assert compiler_lacks_compatibility_compiler('`-vls-mode` requires the compatibility compiler, but no usable V 0.5.2 fallback was found and make is unavailable. On Windows, install GNU make in MSYS2 (`make` or `mingw32-make`) and put its tools, including `sh`, on PATH. Then run `make v1` in `C:\\Users\\me\\v`.')
 	assert compiler_lacks_compatibility_compiler('`-vls-mode` requires the compatibility compiler, but the V source tree could not be found. Run `make v1` in the V source directory.')
-	assert compiler_lacks_compatibility_compiler('`-old-compiler` was requested, but no usable V 0.5.2 fallback was found and make is unavailable. Install make, then run `make v1` in `/home/me/v`.')
-	// The same rewrite as above, on the host where the hint is the short one.
-	assert compiler_lacks_compatibility_compiler('`-old-compiler` was requested, but no usable V 0.5.2 fallback was found and make is unavailable. Install make. Then run `make v1` in `/home/me/v`.')
 	assert compiler_lacks_compatibility_compiler('`make v1` failed with exit code 2. Run it manually in `/home/me/v` for more details.')
 	assert compiler_lacks_compatibility_compiler('`make v1` completed without installing a usable V 0.5.2 fallback at `/home/me/.cache/v1_fallback`.')
 	// A launcher that recovers on its own only announces the fallback before
@@ -590,7 +569,6 @@ fn test_compiler_lacks_compatibility_compiler_detects_every_launcher_refusal() {
 	assert !compiler_lacks_compatibility_compiler('unknown option `-vls-mode`')
 	assert !compiler_lacks_compatibility_compiler('unknown option `-vls-mode`\nV compilation failed (compiler_error); retrying with `/v1_fallback`.')
 	assert !compiler_lacks_compatibility_compiler('`-vls-mode` requires the compatibility compiler, but no usable V 0.5.2 fallback was found; running `make v1` now...\n{"contents":{"kind":"markdown","value":"fn f()"}}')
-	assert !compiler_lacks_compatibility_compiler('`-old-compiler` was requested; retrying with `/v1_fallback`.\n{"contents":{"kind":"markdown","value":"fn f()"}}')
 	// Starting an automatic fallback build does not mean that it succeeds.
 	building := '`-vls-mode` requires the compatibility compiler, but no usable V 0.5.2 fallback was found; running `make v1` now...\n'
 	assert compiler_lacks_compatibility_compiler(building + '`make v1` failed with exit code 2. Run it manually in `/v` for more details.')
@@ -625,34 +603,33 @@ fn test_run_v_line_info_retires_lookups_when_the_compatibility_compiler_is_missi
 	assert app.line_info_mode == .missing
 }
 
-const explicit_compatibility_launcher_stub = r'#!/bin/sh
-for arg in "$@"; do
-	if [ "$arg" = "-old-compiler" ]; then
-		echo "\`-old-compiler\` was requested; retrying with \`/v1_fallback\`." >&2
-		echo "{\"contents\":{\"kind\":\"markdown\",\"value\":\"fn helper()\"}}"
-		exit 0
-	fi
-done
-echo "unknown option \`-vls-mode\`" >&2
-exit 1
+// A launcher that answers `-line-info` with the plain argument vector: any
+// extra compiler-selection argument makes it refuse the request.
+const plain_line_info_launcher_stub = r'#!/bin/sh
+if [ "$#" -gt 7 ]; then
+  echo "unexpected extra compiler arguments: $*" >&2
+  exit 1
+fi
+case " $* " in
+  *hv^4*) echo "{\"contents\":{\"kind\":\"markdown\",\"value\":\"fn helper()\"}}" ;;
+esac
 '
 
-fn test_run_v_line_info_keeps_successful_explicit_compatibility_retry() {
+fn test_run_v_line_info_sends_plain_arguments() {
 	$if windows {
 		return
 	}
 	previous := os.getenv('VLS_V_COMMAND')
-	mut app, uri, root := line_info_stub_app('vls_explicit_compatibility', explicit_compatibility_launcher_stub)
+	mut app, uri, root := line_info_stub_app('vls_plain_arguments', plain_line_info_launcher_stub)
 	defer {
 		restore_v_command(previous)
 		os.rmdir_all(root) or {}
 	}
 	app.capture_output = true
 
-	// An explicit compatibility retry carries a notice before the valid payload.
 	for _ in 0 .. 2 {
 		hover := app.run_v_line_info(.hover, uri, '6:hv^4')
-		assert app.line_info_mode == .compat
+		assert !app.line_info_unavailable, 'a direct compiler keeps line-info available'
 		assert hover is Hover
 		if hover is Hover {
 			assert hover.contents.value.contains('fn helper()')
@@ -682,7 +659,7 @@ fn test_run_v_line_info_retires_lookups_after_automatic_compatibility_build_fail
 	for _ in 0 .. 2 {
 		result := app.run_v_line_info(.hover, uri, '6:hv^4')
 		assert result == ResponseResult('null')
-		assert app.line_info_mode == .missing
+		assert app.line_info_unavailable
 	}
 	assert app.captured_output.len == 1
 	assert app.captured_output[0].contains('window/showMessage')
@@ -699,21 +676,19 @@ fn test_report_missing_compatibility_compiler_names_the_repair() {
 	assert app.captured_output.len == 1
 	assert app.captured_output[0].contains('window/showMessage')
 	// Name the actual repair, not just the symptom.
-	assert app.captured_output[0].contains('make v1')
 	assert app.captured_output[0].contains('VLS_V_COMMAND')
+	assert app.captured_output[0].contains('-vls-mode')
 	assert app.captured_output[0].contains('type":2')
 }
 
 fn test_a_retired_lookup_never_reports_the_missing_compiler_again() {
-	// Once the lookups are retired, `run_v_line_info` answers from the index at
-	// its early `.missing` check, so it never spawns the compiler and never
-	// re-reports. That structural guarantee is why the notice needs no
-	// "already warned" flag.
+	// Once the one-shot lookups are retired, the index answers subsequent
+	// queries without spawning the compiler or sending another notice.
 	previous := os.getenv('VLS_V_COMMAND')
 	mut app := App{
-		capture_output: true
-		line_info_mode: .missing
-		open_files:     map[string]string{}
+		capture_output:        true
+		line_info_unavailable: true
+		open_files:            map[string]string{}
 	}
 	uri := 'file:///tmp/vls_retired_lookup.v'
 	app.open_files[uri] = 'module main\n\n// greet writes a greeting.\nfn greet() {}\n\nfn main() {\n\tgreet()\n}\n'
@@ -731,7 +706,7 @@ fn test_a_retired_lookup_never_reports_the_missing_compiler_again() {
 	}
 	// Nothing was said to the client, and no compiler was launched.
 	assert app.captured_output.len == 0
-	assert app.line_info_mode == .missing
+	assert app.line_info_unavailable
 }
 
 // line_info_stub_app writes `script` as an executable stand-in for `v`, points
@@ -764,17 +739,10 @@ fn restore_v_command(previous string) {
 	}
 }
 
-// A launcher with no in-tree `-line-info` checker that refuses the
-// `-old-compiler` selector but reruns the request against a compatibility
-// compiler on its own. The refusal is on every invocation, so an empty answer
-// through it must not be read as "nothing here can serve line info".
+// A launcher that announces a compatibility retry on every invocation but
+// still answers `-line-info`. The standing refusal must not be read as proof
+// that nothing here can serve line info.
 const recovering_launcher_stub = r'#!/bin/sh
-for arg in "$@"; do
-	if [ "$arg" = "-old-compiler" ]; then
-		echo "unknown option \`-old-compiler\`" >&2
-		exit 1
-	fi
-done
 echo "unknown option \`-vls-mode\`" >&2
 echo "V compilation failed (compiler_error); retrying with \`/v1_fallback\`." >&2
 case " $* " in
@@ -782,14 +750,8 @@ case " $* " in
 esac
 '
 
-// A launcher that refuses both the options and the selector, and stops there.
+// A launcher that refuses the line-info options and stops there.
 const dead_end_launcher_stub = r'#!/bin/sh
-for arg in "$@"; do
-	if [ "$arg" = "-old-compiler" ]; then
-		echo "unknown option \`-old-compiler\`" >&2
-		exit 1
-	fi
-done
 echo "unknown option \`-vls-mode\`" >&2
 exit 1
 '
@@ -813,11 +775,11 @@ fn test_run_v_line_info_keeps_a_recovering_launcher_after_an_empty_lookup() {
 	// A hover past the end of the file resolves nothing, which is an ordinary
 	// answer and not a reason to stop asking.
 	assert app.run_v_line_info(.hover, uri, '9:hv^1') == ResponseResult('null')
-	assert app.line_info_mode == .direct
+	assert !app.line_info_unavailable
 
 	// So the very next hover still reaches the launcher.
 	hover := app.run_v_line_info(.hover, uri, '6:hv^4')
-	assert app.line_info_mode == .direct
+	assert !app.line_info_unavailable
 	assert hover is Hover
 	if hover is Hover {
 		assert hover.contents.value.contains('fn helper()')
@@ -841,19 +803,26 @@ fn test_run_v_line_info_retires_lookups_when_the_launcher_only_refuses() {
 	assert app.line_info_mode == .missing
 }
 
-fn test_with_line_info_selection_only_asks_for_the_compatibility_compiler_when_needed() {
-	base := build_v_line_info_args_single('/tmp/a.v', '10:gd^5', '/tmp/a.v')
-	mut app := App{}
-	// Unprobed and known-direct compilers are driven without a selection flag, so
-	// V releases that predate `-old-compiler` never see it.
-	assert app.line_info_mode == .unknown
-	assert app.with_line_info_selection(base) == base
-	app.line_info_mode = .direct
-	assert app.with_line_info_selection(base) == base
-	app.line_info_mode = .compat
-	selected := app.with_line_info_selection(base)
-	assert selected[0] == '-old-compiler'
-	assert selected[1..] == base
+fn test_build_v_line_info_args_are_plain() {
+	// Exact equality guards against extra compiler-selection arguments.
+	assert build_v_line_info_args_single('/tmp/a.v', '10:gd^5', '/tmp/a.v') == [
+		'-w',
+		'-check',
+		'-nocolor',
+		'-vls-mode',
+		'-line-info',
+		'/tmp/a.v:10:gd^5',
+		'/tmp/a.v',
+	]
+	assert build_v_line_info_args_multifile('a.v', '10:gd^5') == [
+		'-w',
+		'-check',
+		'-nocolor',
+		'-vls-mode',
+		'-line-info',
+		'a.v:10:gd^5',
+		'.',
+	]
 }
 
 fn test_line_info_unavailable_result_answers_hover_from_the_index() {
@@ -1278,6 +1247,29 @@ fn test_program_content_fingerprint_drops_the_listing_on_create_and_delete() {
 	assert app.file_list_cache.len == 0
 }
 
+fn test_program_content_fingerprint_keeps_other_roots_listing_on_create() {
+	root_a := os.join_path(os.temp_dir(), 'vls_fpscope_${os.getpid()}_${time.now().unix_nano()}')
+	root_b := '${root_a}_b'
+	interop_test_must_mkdir_all(root_a)
+	interop_test_must_mkdir_all(root_b)
+	defer {
+		os.rmdir_all(root_a) or {}
+		os.rmdir_all(root_b) or {}
+	}
+	interop_test_must_write_file(os.join_path(root_a, 'main.v'), 'module a\n\nfn main() {}\n')
+	interop_test_must_write_file(os.join_path(root_b, 'main.v'), 'module b\n\nfn main() {}\n')
+	mut app := App{}
+	_ := app.program_content_fingerprint(root_a)
+	_ := app.program_content_fingerprint(root_b)
+	assert root_a in app.file_list_cache && root_b in app.file_list_cache
+
+	app.forget_project_files_in(os.join_path(root_a, 'added.v'))
+	assert root_a !in app.file_list_cache, 'the changed root listing must be dropped'
+	// root_b only shares a prefix with root_a; the boundary-aware comparison
+	// must keep it, or every watcher event re-walks unrelated projects.
+	assert root_b in app.file_list_cache, 'an unrelated root listing must be kept'
+}
+
 fn test_diag_disk_cache_round_trip_and_rejections() {
 	previous := with_temp_diag_cache_dir('roundtrip')
 	defer {
@@ -1470,6 +1462,83 @@ fn test_run_v_check_returns_cached_result_without_compiler() {
 	missing := app.run_v_check(uri, changed)
 	assert missing.len == 0, missing.str()
 	os.rmdir_all(root) or {}
+}
+
+fn test_two_slow_jobs_reuse_seeded_disk_diagnostics() {
+	// Every worker starts with an empty result cache. A "disk already loaded"
+	// marker carried from a previous worker makes the second job skip merging
+	// the persisted results, so it invokes the compiler again.
+	previous_cache := with_temp_diag_cache_dir('two_slow_jobs')
+	previous_command := os.getenv('VLS_V_COMMAND')
+	defer {
+		restore_diag_cache_dir(previous_cache)
+		restore_v_command(previous_command)
+	}
+	root := os.join_path(os.temp_dir(), 'vls_2jobs_${os.getpid()}_${time.now().unix_nano()}')
+	work := os.join_path(root, 'work')
+	interop_test_must_mkdir_all(work)
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	// With no compiler, a memory/disk miss can only answer an empty report.
+	os.setenv('VLS_V_COMMAND', os.join_path(root, 'no-such-compiler'), true)
+	source := os.join_path(root, 'main.v')
+	content := 'module main\n\nfn main() {}\n'
+	interop_test_must_write_file(source, content)
+	uri := path_to_uri(source)
+	seed_app := &App{
+		open_files: {
+			uri: content
+		}
+		temp_dir:   work
+	}
+	real_path := uri_to_path(uri)
+	program_dir := seed_app.program_root(real_path)
+	fingerprint := compiler_fingerprint() + '\n' +
+		seed_app.program_content_fingerprint(program_overlay_root(real_path, program_dir))
+	save_diag_disk_entry(program_dir, uri, DiagCacheEntry{
+		fingerprint: fingerprint
+		errors:      [
+			JsonError{
+				path:    real_path
+				message: 'persisted diagnostic'
+				line_nr: 1
+				col:     1
+				level:   'error'
+			},
+		]
+	})
+
+	mut scheduler := new_diagnostics_scheduler()
+	project_key := 'two-slow-jobs'
+	helper := &App{}
+	for i in 0 .. 2 {
+		tickets := scheduler.begin_project_schedule(uri, project_key)
+		slow := tickets.filter(it.kind == .slow)[0]
+		job := DiagnosticsJob{
+			uri:                uri
+			content:            content
+			open_files:         {
+				uri: content
+			}
+			project_key:        project_key
+			project_generation: slow.project_generation
+			global_generation:  slow.global_generation
+			generation:         slow.generation
+			write_mutex:        helper.write_mutex
+		}
+		run_diagnostics_job(mut scheduler, job)
+		scheduler.finish(job)
+		entry := scheduler.diag_cache_entry(uri) or {
+			assert false, 'job ${i} published nothing'
+			return
+		}
+		items := entry.published_items or {
+			assert false, 'job ${i} published no items'
+			return
+		}
+		assert items.len == 1 && items[0].message == 'persisted diagnostic', 'job ${i} re-ran the compiler instead of reusing persisted diagnostics'
+	}
 }
 
 fn test_run_v_check_nested_program_subdir_is_clean() {
@@ -2913,7 +2982,7 @@ fn test_publish_diagnostics_params() {
 }
 
 // ============================================================================
-// Compiler-compatibility matrix: one stub compiler per LineInfoMode.
+// Compiler-compatibility matrix: one stub compiler per probed LineInfoMode.
 // Each stub answers `-check` with a diagnostic (so diagnostics are
 // independent of the `-line-info` mode) and answers `-line-info` the way
 // its generation does. Every test asserts the probed mode, that a
@@ -2922,9 +2991,11 @@ fn test_publish_diagnostics_params() {
 // ============================================================================
 
 // A current compiler answers `-line-info` itself: no refusal, no selector.
-const compat_matrix_modern_direct_stub = r'#!/bin/sh
+const line_info_and_check_stub = r'#!/bin/sh
 case " $* " in
   *"-line-info"*)
+    [ "$#" -eq 7 ] && [ "$1" = "-w" ] && [ "$2" = "-check" ] &&
+      [ "$3" = "-nocolor" ] && [ "$4" = "-vls-mode" ] && [ "$5" = "-line-info" ] || exit 2
     case " $* " in
       *hv^4*) echo "{\"contents\":{\"kind\":\"markdown\",\"value\":\"fn helper()\"}}" ;;
     esac
@@ -2941,41 +3012,11 @@ esac
 exit 0
 '
 
-// An older launcher refuses `-line-info` until `-old-compiler` selects it.
-const compat_matrix_old_flag_stub = r'#!/bin/sh
-case " $* " in
-  *"-line-info"*)
-    for arg in "$@"; do
-      if [ "$arg" = "-old-compiler" ]; then
-        echo "\`-old-compiler\` was requested; retrying with \`/v1_fallback\`." >&2
-        echo "{\"contents\":{\"kind\":\"markdown\",\"value\":\"fn helper()\"}}"
-        exit 0
-      fi
-    done
-    echo "unknown option \`-vls-mode\`" >&2
-    exit 1
-    ;;
-esac
-case " $* " in
-  *" -check "*)
-    for last in "$@"; do :; done
-    echo "${last}:1:1: error: stub check error" >&2
-    exit 1
-    ;;
-esac
-exit 0
-'
-
-// A launcher with no checker refuses the options and the selector outright.
+// A launcher with no checker refuses the line-info options outright.
 const compat_matrix_dead_end_stub = r'#!/bin/sh
 case " $* " in
   *"-line-info"*)
-    for arg in "$@"; do
-      if [ "$arg" = "-old-compiler" ]; then
-        echo "unknown option \`-old-compiler\`" >&2
-        exit 1
-      fi
-    done
+    echo "$*" >> "$(dirname "$0")/queries.txt"
     echo "unknown option \`-vls-mode\`" >&2
     exit 1
     ;;
@@ -2996,15 +3037,15 @@ fn test_compat_matrix_modern_direct_probes_direct() {
 		return
 	}
 	previous := os.getenv('VLS_V_COMMAND')
-	mut app, uri, root := line_info_stub_app('vls_compat_modern', compat_matrix_modern_direct_stub)
+	mut app, uri, root := line_info_stub_app('vls_line_info_and_check', line_info_and_check_stub)
 	defer {
 		restore_v_command(previous)
 		os.rmdir_all(root) or {}
 	}
-	assert app.line_info_mode == .unknown
+	assert !app.line_info_unavailable
 
 	hover := app.run_v_line_info(.hover, uri, '6:hv^4')
-	assert app.line_info_mode == .direct
+	assert !app.line_info_unavailable
 	assert hover is Hover
 	if hover is Hover {
 		assert hover.contents.value.contains('fn helper()')
@@ -3015,40 +3056,8 @@ fn test_compat_matrix_modern_direct_probes_direct() {
 	assert check.len > 0, 'expected diagnostics from the modern stub'
 	assert check[0].message.contains('stub check error')
 
-	// A probed mode never regresses within the session.
 	again := app.run_v_line_info(.hover, uri, '6:hv^4')
-	assert app.line_info_mode == .direct
-	assert again is Hover
-}
-
-fn test_compat_matrix_old_flag_needs_explicit_selector() {
-	$if windows {
-		// The stand-in compiler is a POSIX shell script.
-		return
-	}
-	previous := os.getenv('VLS_V_COMMAND')
-	mut app, uri, root := line_info_stub_app('vls_compat_old_flag', compat_matrix_old_flag_stub)
-	defer {
-		restore_v_command(previous)
-		os.rmdir_all(root) or {}
-	}
-	assert app.line_info_mode == .unknown
-
-	hover := app.run_v_line_info(.hover, uri, '6:hv^4')
-	assert app.line_info_mode == .compat
-	assert hover is Hover
-	if hover is Hover {
-		assert hover.contents.value.contains('fn helper()')
-	}
-
-	content := os.read_file(uri_to_path(uri)) or { '' }
-	check := app.run_v_check(uri, content)
-	assert check.len > 0, 'expected diagnostics from the old-flag stub'
-	assert check[0].message.contains('stub check error')
-
-	// Compat stays compat: the retry keeps selecting the checker directly.
-	again := app.run_v_line_info(.hover, uri, '6:hv^4')
-	assert app.line_info_mode == .compat
+	assert !app.line_info_unavailable
 	assert again is Hover
 }
 
@@ -3064,13 +3073,12 @@ fn test_compat_matrix_dead_end_without_checker() {
 		os.rmdir_all(root) or {}
 	}
 	app.capture_output = true
-	assert app.line_info_mode == .unknown
+	assert !app.line_info_unavailable
 
 	assert app.run_v_line_info(.hover, uri, '6:hv^4') == ResponseResult('null')
-	assert app.line_info_mode == .missing
+	assert app.line_info_unavailable
 
-	// Retiring the lookups must not retire diagnostics: `v check` needs
-	// no compatibility compiler.
+	// Diagnostics still use the compiler after it refuses the editor query.
 	content := os.read_file(uri_to_path(uri)) or { '' }
 	check := app.run_v_check(uri, content)
 	assert check.len > 0, 'expected diagnostics from the dead-end stub'
@@ -3078,8 +3086,10 @@ fn test_compat_matrix_dead_end_without_checker() {
 
 	// Retired stays retired: no new process, no second notice.
 	assert app.run_v_line_info(.hover, uri, '6:hv^4') == ResponseResult('null')
-	assert app.line_info_mode == .missing
+	assert app.line_info_unavailable
 	assert app.captured_output.len == 1
+	queries := os.read_lines(os.join_path(root, 'bin', 'queries.txt'))!
+	assert queries.len == 1
 }
 
 // ============================================================================
@@ -3681,6 +3691,29 @@ fn test_cov_create_links_and_materialize_overlay_file() {
 	assert !os.exists(os.join_path(base, 'denied.v')), 'a skipped file is not written'
 }
 
+// test_overlay_untracked_link_links_files_without_elevation checks that an
+// untracked project file is linked into the overlay on Windows, where symlinks
+// need privileges. The old symlink-only linker copied each file instead.
+fn test_overlay_untracked_link_links_files_without_elevation() {
+	$if !windows {
+		return
+	}
+	base := os.join_path(os.temp_dir(), 'vls_untracked_link_${os.getpid()}')
+	interop_test_must_mkdir_all(base)
+	defer {
+		os.rmdir_all(base) or {}
+	}
+	source := os.join_path(base, 'source.v')
+	interop_test_must_write_file(source, 'module main\n')
+	target := os.join_path(base, 'target.v')
+	create_overlay_untracked_link(source, target) or {
+		assert false, 'an untracked file must be linkable: ${err}'
+		return
+	}
+	assert os.is_file(target), 'the linked overlay entry is a file'
+	assert (os.read_file(target) or { '' }) == 'module main\n', 'the link reads as the source'
+}
+
 fn test_cov_local_import_rel_dirs_closure() {
 	base := os.join_path(os.temp_dir(), 'vls_cov_imports_${os.getpid()}')
 	root := os.join_path(base, 'proj')
@@ -3969,29 +4002,21 @@ fn test_cov_run_v_line_info_once_singlefile_via_stub() {
 		return
 	}
 	previous := os.getenv('VLS_V_COMMAND')
-	mut app, uri, root := line_info_stub_app('vls_cov_once', compat_matrix_modern_direct_stub)
+	mut app, uri, root := line_info_stub_app('vls_cov_once', line_info_and_check_stub)
 	defer {
 		restore_v_command(previous)
 		os.rmdir_all(root) or {}
 	}
 	work_dir := os.dir(uri_to_path(uri))
 	result := app.run_v_line_info_once(.hover, uri, '6:hv^4', work_dir)
-	assert app.line_info_mode == .direct, 'a direct compiler probes direct'
+	assert !app.line_info_unavailable
 	assert result is Hover, 'a direct single-file lookup answers hover'
 	if result is Hover {
 		assert (result as Hover).contents.value.contains('fn helper()'), 'the stub payload is kept'
 	}
 }
 
-fn test_cov_run_v_line_info_pooled_returns_none_without_pool() {
-	mut compat_app := App{
-		line_info_mode: .compat
-	}
-	if _ := compat_app.run_v_line_info_pooled(.hover, 'file:///tmp/x.v', '1:hv^1') {
-		assert false, 'compat mode never uses the pool'
-	} else {
-		assert true, 'compat mode skips the pool'
-	}
+fn test_cov_run_v_line_info_pooled_returns_none_when_retired() {
 	mut missing_app := App{
 		line_info_mode: .missing
 	}
@@ -4784,8 +4809,9 @@ fn test_rush_leaves_the_slow_job_behind_a_waiting_fast_job() {
 	mut scheduler := rush_test_scheduler(mut app)
 	project_key := 'file:///rush_project'
 	now := time.now().unix_milli()
-	rush_test_schedule(mut scheduler, mut app, uri, project_key, now + diagnostics_fast_debounce_ms,
-		now + diagnostics_slow_debounce_ms)
+	fast_deadline := now + 10_000
+	slow_deadline := fast_deadline + diagnostics_slow_debounce_ms
+	rush_test_schedule(mut scheduler, mut app, uri, project_key, fast_deadline, slow_deadline)
 
 	app.rush_pending_diagnostics(uri)
 
@@ -4793,17 +4819,51 @@ fn test_rush_leaves_the_slow_job_behind_a_waiting_fast_job() {
 		assert false, 'the slow job is pending'
 		return
 	}
-	assert slow.ready_at == now + diagnostics_slow_debounce_ms, 'a fast job still waiting holds the slow one back'
+	assert slow.ready_at == slow_deadline, 'a fast job still waiting holds the slow one back'
 	jobs, _ := scheduler.take_ready_jobs(time.now().unix_milli())
 	assert jobs.len == 0, 'neither tier is due yet, so nothing publishes'
-	fast, _ := scheduler.take_ready_jobs(now + diagnostics_fast_debounce_ms)
+	fast, _ := scheduler.take_ready_jobs(fast_deadline)
 	assert fast.len == 1, 'the fast tier publishes at its own deadline'
 	assert fast[0].kind == .fast, 'the fast tier is the one that publishes'
 	scheduler.finish(fast[0])
-	answer, _ := scheduler.take_ready_jobs(now + diagnostics_slow_debounce_ms)
+	answer, _ := scheduler.take_ready_jobs(slow_deadline)
 	assert answer.len == 1, 'the slow answer follows the fast one'
 	assert answer[0].kind == .slow, 'the slow tier is the one that follows'
 	scheduler.finish(answer[0])
+}
+
+fn test_clean_fast_result_clears_an_earlier_fast_result_only() {
+	mut app := &App{
+		capture_output: true
+	}
+	mut scheduler := new_diagnostics_scheduler()
+	uri := 'file:///fast_clear.v'
+	global_generation, first := scheduler.next_generation(uri)
+	job := DiagnosticsJob{
+		uri:               uri
+		global_generation: global_generation
+		generation:        first
+		kind:              .fast
+		write_mutex:       app.write_mutex
+	}
+	broken := app.diagnostics_notification_for(uri, '}\n', [JsonError{
+		message: 'unexpected delimiter'
+		line_nr: 1
+		col:     1
+		len:     1
+		level:   'error'
+	}])
+	assert scheduler.publish_if_current(mut app, job, broken)
+	_, next := scheduler.next_generation(uri)
+	scheduler.forget_published_errors(uri)
+	current := DiagnosticsJob{ ...job, generation: next }
+	clean := app.diagnostics_notification_for(uri, '', [])
+	assert !scheduler.publish_if_current(mut app, job, clean)
+	assert scheduler.publish_if_current(mut app, current, clean)
+	assert !scheduler.publish_if_current(mut app, current, clean)
+	assert scheduler.publish_if_current(mut app, DiagnosticsJob{ ...current, kind: .slow }, broken)
+	assert !scheduler.publish_if_current(mut app, current, clean)
+	assert app.captured_output.len == 3
 }
 
 fn test_rush_publishes_the_fast_tier_before_the_flushed_slow_one() {
@@ -5238,4 +5298,597 @@ fn test_nrw_check_dir_requires_an_unchanged_import_block() {
 	interop_test_must_write_file(os.join_path(core_dir, 'core.v'), nested['core/core.v'])
 	core_file := os.join_path(core_dir, 'core.v')
 	assert app.narrow_check_dir(core_file, program_dir, nested['core/core.v']) == '', 'a module reached through another keeps the program the target'
+}
+
+fn test_async_line_info_dispatch_needs_a_completed_probe() {
+	mut app := &App{}
+	assert !app.should_dispatch_async_line_info(), 'no probe means the loop stays synchronous'
+	app.line_info_mode = .direct
+	assert !app.should_dispatch_async_line_info(), 'a mode set elsewhere is not a probe of this session'
+	app.line_info_probe_done = true
+	assert app.should_dispatch_async_line_info(), 'a probed direct compiler runs on workers'
+	app.line_info_mode = .missing
+	assert !app.should_dispatch_async_line_info(), 'a retired compiler never dispatches a worker'
+}
+
+fn test_line_info_cancel_fn_reports_the_request_flag() {
+	mut app := &App{}
+	quiet := app.line_info_cancel_fn()
+	assert quiet() == false, 'no flag means no cancellation'
+	flag := &CancelFlag{}
+	app.line_info_cancel = flag
+	poll := app.line_info_cancel_fn()
+	assert poll() == false, 'an unset flag does not cancel'
+	flag.cancel()
+	assert poll() == true, 'a cancelled flag cancels the pooled wait'
+}
+
+fn test_line_info_snapshot_shares_the_session_query_pool() {
+	mut app := &App{
+		open_files:           map[string]string{}
+		v3_line_info_enabled: true
+	}
+	_ = app.v3_query_pool()
+	defer {
+		app.stop_v3_queries()
+	}
+	flag := &CancelFlag{}
+	snap := app.line_info_snapshot(flag)
+	assert snap.v3_query_servers == app.v3_query_servers, 'the worker reuses the session pool instead of making its own'
+	assert snap.v3_line_info_enabled == true, 'the worker keeps the session enablement'
+	assert snap.v3_one_shot_unsupported == app.v3_one_shot_unsupported, 'the worker keeps the session one-shot state'
+	assert snap.line_info_workers == app.line_info_workers, 'the worker joins through the session group'
+}
+
+fn test_purge_finished_line_info_merges_worker_capabilities() {
+	// A worker answers through a private snapshot: a refusal or unsupported
+	// probe it discovers must reach the session through the shared flag, or
+	// later requests repeat the same doomed probe and keep dispatching workers.
+	mut app := &App{
+		line_info_cancels: map[string]&CancelFlag{}
+	}
+	flag := &CancelFlag{}
+	app.line_info_cancels['11'] = flag
+	flag.record_line_info_missing()
+	flag.record_v3_one_shot_unsupported()
+	flag.finish()
+	app.purge_finished_line_info()
+	assert app.line_info_mode == .missing, 'the worker refusal retires the session lookups'
+	assert app.line_info_unavailable, 'the session stops spawning one-shot probes'
+	assert app.v3_one_shot_unsupported, 'the session stops probing the unsupported V3'
+	assert '11' !in app.line_info_cancels, 'the finished flag is dropped'
+	// A worker that found nothing changes no capability.
+	mut quiet := &App{
+		line_info_mode:    .direct
+		line_info_cancels: map[string]&CancelFlag{}
+	}
+	plain := &CancelFlag{}
+	quiet.line_info_cancels['12'] = plain
+	plain.finish()
+	quiet.purge_finished_line_info()
+	assert quiet.line_info_mode == .direct, 'a clean worker keeps the probed mode'
+	assert !quiet.line_info_unavailable
+	assert !quiet.v3_one_shot_unsupported
+}
+
+fn test_cancel_and_join_line_info_workers_cancels_in_flight() {
+	mut app := &App{
+		line_info_cancels: map[string]&CancelFlag{}
+	}
+	// No workers: joining returns at once.
+	app.cancel_and_join_line_info_workers()
+	flag := &CancelFlag{}
+	app.line_info_cancels['7'] = flag
+	app.cancel_and_join_line_info_workers()
+	assert flag.is_cancelled(), 'shutdown cancels the in-flight worker flag'
+}
+
+fn test_accept_shutdown_cancels_line_info_workers_before_pool_teardown() {
+	// A dispatched worker's flag lives in line_info_cancels until its request
+	// loop can clean it up. Shutdown must cancel it itself: waiting on the
+	// shared compiler pools first blocks the only thread that can set the flag
+	// the worker polls, while queued workers register pool operations.
+	mut app := &App{
+		open_files:        map[string]string{}
+		line_info_cancels: map[string]&CancelFlag{}
+		capture_output:    true
+	}
+	flag := &CancelFlag{}
+	app.line_info_cancels['17'] = flag
+	app.accept_shutdown(17)
+	assert flag.is_cancelled(), 'shutdown cancels in-flight line-info workers'
+	assert app.is_shutdown
+	assert app.captured_output.len == 1
+	assert app.captured_output[0].contains('"id":17')
+}
+
+fn test_shutdown_cancels_diagnostics_before_joining_line_info_waiters() {
+	// A diagnostics check holds the shared program-copy lock across its
+	// compiler run and only stops when its scheduler job goes stale. An async
+	// line-info query waits on that same lock and polls its own cancel flag
+	// only after acquiring it, so setting the flag alone cannot let the join
+	// return while diagnostics still holds the lock.
+	mut app := &App{
+		open_files:        map[string]string{}
+		line_info_cancels: map[string]&CancelFlag{}
+		capture_output:    true
+	}
+	mut scheduler := new_diagnostics_scheduler()
+	scheduler.paused = true
+	app.diagnostics_scheduler = scheduler
+	job := DiagnosticsJob{
+		uri:               'file:///tmp/shutdown_lock.v'
+		global_generation: scheduler.global_generation
+		write_mutex:       app.write_mutex
+	}
+	mut pool := new_shared_diagnostics_server_pool()
+	mut program := pool.program_copy('/tmp/shutdown_lock')
+	check_started := chan bool{cap: 1}
+	mut check_thread := spawn fn [mut scheduler, job, mut program, check_started] () {
+		program.mutex.lock()
+		check_started <- true
+		// A compiler run would hold the copy until its job goes stale. The
+		// deadline keeps a wrongly ordered teardown from hanging the suite.
+		deadline := time.now().unix_milli() + 1500
+		for scheduler.is_job_current(job) && time.now().unix_milli() < deadline {
+			time.sleep(time.millisecond)
+		}
+		program.mutex.unlock()
+	}()
+	_ = <-check_started
+	mut flag := &CancelFlag{}
+	flag.cancel()
+	app.line_info_cancels['21'] = flag
+	mut wg := app.line_info_workers
+	app.line_info_workers.add(1)
+	query_done := chan bool{cap: 1}
+	mut query_thread := spawn fn [mut program, mut flag, query_done, mut wg] () {
+		defer {
+			wg.done()
+		}
+		program.mutex.lock()
+		was_cancelled := flag.is_cancelled()
+		program.mutex.unlock()
+		query_done <- was_cancelled
+	}()
+	// Let the query reach the lock before teardown starts.
+	time.sleep(5 * time.millisecond)
+	started_ms := time.now().unix_milli()
+	app.accept_shutdown(21)
+	elapsed_ms := time.now().unix_milli() - started_ms
+	was_cancelled := <-query_done
+	check_thread.wait()
+	query_thread.wait()
+	assert elapsed_ms < 800, 'joining before cancelling diagnostics waited ${elapsed_ms}ms'
+	assert was_cancelled, 'the query saw the cancellation after it got the lock'
+	assert app.is_shutdown
+}
+
+fn cached_overlay_test_app(base string, proj string, sub string, main_content string) (&App, string, string) {
+	interop_test_must_mkdir_all(sub)
+	work := os.join_path(base, 'work')
+	interop_test_must_mkdir_all(work)
+	importer := os.join_path(proj, 'helper.v')
+	interop_test_must_write_file(importer, 'module main\n\nfn helper() int {\n\treturn 1\n}\n')
+	main_file := os.join_path(sub, 'main.v')
+	interop_test_must_write_file(main_file, 'module main\n\nfn main() {\n}\n')
+	main_uri := path_to_uri(main_file)
+	mut app := &App{
+		temp_dir:            work
+		open_files:          {
+			main_uri: main_content
+		}
+		overlay_cache_store: new_overlay_cache_store()
+	}
+	return app, main_file, importer
+}
+
+fn test_cached_overlay_publishes_canonical_temp_root() {
+	// A lexically aliased temp root used to be stored as-is; the compiler
+	// reports canonical paths, which then fail the lexical containment test in
+	// source_path_from_overlay and leak temp-tree locations to the client.
+	base := os.join_path(os.temp_dir(),
+		'vls_ov_canonical_${os.getpid()}_${time.now().unix_nano()}')
+	proj := os.join_path(base, 'proj')
+	sub := os.join_path(proj, 'sub')
+	stub := os.join_path(base, 'stub')
+	interop_test_must_mkdir_all(stub)
+	mut app, main_file, _ := cached_overlay_test_app(base, proj, sub,
+		'module main\n\nfn main() {\n\tprintln(helper())\n}\n')
+	previous_tmp := os.getenv('TMPDIR')
+	os.setenv('TMPDIR', os.join_path(stub, '..'), true)
+	defer {
+		if previous_tmp == '' {
+			os.unsetenv('TMPDIR')
+		} else {
+			os.setenv('TMPDIR', previous_tmp, true)
+		}
+		app.drop_all_overlays()
+		os.rmdir_all(base) or {}
+	}
+	overlay := app.prepare_line_info_overlay(main_file, proj) or {
+		assert false, 'cached overlay must succeed: ${err}'
+		return
+	}
+	canonical_root := normalize_overlay_path(os.real_path(overlay.temp_root))
+	assert overlay.temp_root == canonical_root, 'the staging root must be canonical before it is cached'
+	canonical_helper := os.join_path(canonical_root, 'helper.v')
+	mapped := source_path_from_overlay(canonical_helper, overlay, '')
+	assert normalize_overlay_path(mapped) ==
+		normalize_overlay_path(os.join_path(overlay.source_display_root, 'helper.v')), 'a canonical compiler path must map back to the original source'
+}
+
+fn test_prepare_cached_overlay_keeps_line_info_importers() {
+	base := os.join_path(os.temp_dir(), 'vls_cached_importers_${os.getpid()}')
+	proj := os.join_path(base, 'proj')
+	sub := os.join_path(proj, 'sub')
+	defer {
+		os.rmdir_all(base) or {}
+	}
+	main_content := 'module main\n\nfn main() {\n\tprintln(helper())\n}\n'
+	mut app, main_file, importer := cached_overlay_test_app(base, proj, sub, main_content)
+	defer {
+		app.drop_all_overlays()
+	}
+	importer_content := os.read_file(importer) or { '' }
+	first := app.prepare_line_info_overlay(main_file, proj) or {
+		assert false, 'first cached overlay must succeed: ${err}'
+		return
+	}
+	assert os.read_file(first.temp_source_file) or { '' } == main_content, 'the buffer is materialized'
+	first_copy := os.join_path(first.temp_root, 'helper.v')
+	assert !os.is_link(first_copy), 'the cached tree holds the importer as a file, not a symlink'
+	assert os.read_file(first_copy) or { '' } == importer_content, 'the importer content is materialized'
+	// A cache hit keeps the importer: it is part of the tracked set, not
+	// re-linked from disk.
+	second := app.prepare_line_info_overlay(main_file, proj) or {
+		assert false, 'second cached overlay must succeed: ${err}'
+		return
+	}
+	assert second.temp_root == first.temp_root, 'the second request hits the cache'
+	second_copy := os.join_path(second.temp_root, 'helper.v')
+	assert !os.is_link(second_copy), 'the cache hit keeps the importer as a file'
+	assert os.read_file(second_copy) or { '' } == importer_content, 'the cache hit keeps the importer content'
+}
+
+fn test_overlay_cache_separates_nested_work_dirs() {
+	// Two programs under one v.mod mirror the same project root but can have
+	// different local-import closures. They must not share a cached tree.
+	base := os.join_path(os.temp_dir(), 'vls_overlay_workdir_${os.getpid()}')
+	proj := os.join_path(base, 'proj')
+	sub := os.join_path(proj, 'sub')
+	work := os.join_path(base, 'work')
+	interop_test_must_mkdir_all(sub)
+	interop_test_must_mkdir_all(work)
+	interop_test_must_write_file(os.join_path(proj, 'v.mod'), 'Module {}\n')
+	main_file := os.join_path(sub, 'main.v')
+	main_content := 'module main\n\nfn main() {\n}\n'
+	interop_test_must_write_file(main_file, main_content)
+	defer {
+		os.rmdir_all(base) or {}
+	}
+	mut app := &App{
+		temp_dir:            work
+		open_files:          {
+			path_to_uri(main_file): main_content
+		}
+		overlay_cache_store: new_overlay_cache_store()
+	}
+	defer {
+		app.drop_all_overlays()
+	}
+	outer := app.prepare_line_info_overlay(main_file, proj) or {
+		assert false, 'outer cached overlay must succeed: ${err}'
+		return
+	}
+	inner := app.prepare_line_info_overlay(main_file, sub) or {
+		assert false, 'inner cached overlay must succeed: ${err}'
+		return
+	}
+	assert outer.source_root == inner.source_root, 'both checks mirror the project root'
+	assert outer.source_work_dir != inner.source_work_dir, 'the checks start from different directories'
+	assert outer.temp_root != inner.temp_root, 'distinct work dirs need distinct cached trees'
+	mut store := app.overlay_cache_store or {
+		assert false, 'the cached path sets the store'
+		return
+	}
+	assert store.entries.len == 2, 'the cache keeps one entry per root and work dir'
+}
+
+fn test_evict_expired_overlays_frees_idle_trees() {
+	base := os.join_path(os.temp_dir(), 'vls_overlay_evict_${os.getpid()}')
+	proj := os.join_path(base, 'proj')
+	sub := os.join_path(proj, 'sub')
+	work := os.join_path(base, 'work')
+	defer {
+		os.rmdir_all(base) or {}
+	}
+	main_content := 'module main\n\nfn main() {\n}\n'
+	mut app, main_file, _ := cached_overlay_test_app(base, proj, sub, main_content)
+	defer {
+		app.drop_all_overlays()
+	}
+	first := app.prepare_line_info_overlay(main_file, proj) or {
+		assert false, 'cached overlay must succeed: ${err}'
+		return
+	}
+	mut store := app.overlay_cache_store or {
+		assert false, 'the cached path sets the store'
+		return
+	}
+	mut key := ''
+	for k in store.entries.keys() {
+		key = k
+	}
+	assert os.is_dir(first.temp_root), 'the published tree exists'
+	mut entry := store.entries[key] or {
+		assert false, 'the cached entry exists'
+		return
+	}
+	idle_ms := time.now().unix_milli() - overlay_idle_evict_ms - 1
+	entry.built_ms = idle_ms
+	entry.used_ms = idle_ms
+	store.entries[key] = entry
+
+	app.evict_expired_overlays(time.now().unix_milli())
+	// The idle entry stops being a cache hit, but its tree is retired, not
+	// deleted: a compiler run may still be reading it. It stays until older
+	// than any possible compiler run.
+	assert os.is_dir(first.temp_root), 'the retired tree stays for in-flight readers'
+	mut retired_entry := store.entries[key] or {
+		assert false, 'the entry stays as the owner of the retired tree'
+		return
+	}
+	assert retired_entry.temp_root == '', 'the idle entry no longer publishes a tree'
+	assert retired_entry.retired.len == 1, 'the tree is retired for draining'
+	assert retired_entry.retired[0].root == first.temp_root
+	// Once older than any possible compiler run, a later pass deletes it.
+	aged_ms := time.now().unix_milli() + overlay_retired_ttl_ms() + 1
+	app.evict_expired_overlays(aged_ms)
+	assert key !in store.entries, 'an aged idle entry leaves the store'
+	assert !os.is_dir(first.temp_root), 'its tree is removed once no reader can use it'
+}
+
+fn test_drop_overlays_under_removes_a_closed_workspace() {
+	base := os.join_path(os.temp_dir(), 'vls_overlay_closed_ws_${os.getpid()}')
+	proj := os.join_path(base, 'proj')
+	sub := os.join_path(proj, 'sub')
+	work := os.join_path(base, 'work')
+	defer {
+		os.rmdir_all(base) or {}
+	}
+	main_content := 'module main\n\nfn main() {\n}\n'
+	mut app, main_file, _ := cached_overlay_test_app(base, proj, sub, main_content)
+	defer {
+		app.drop_all_overlays()
+	}
+	first := app.prepare_line_info_overlay(main_file, proj) or {
+		assert false, 'cached overlay must succeed: ${err}'
+		return
+	}
+	mut store := app.overlay_cache_store or {
+		assert false, 'the cached path sets the store'
+		return
+	}
+	assert store.entries.len == 1, 'the workspace has one cached entry'
+
+	app.drop_overlays_under(proj)
+	// The entry stops being a cache hit, but its tree is retired for any
+	// in-flight compiler reader, not deleted at once.
+	assert os.is_dir(first.temp_root), 'the retired tree stays for in-flight readers'
+	assert store.entries.len == 1, 'the entry stays as the owner of the retired tree'
+	mut key := ''
+	for k in store.entries.keys() {
+		key = k
+	}
+	mut retired_entry := store.entries[key] or {
+		assert false, 'the retired owner exists'
+		return
+	}
+	assert retired_entry.temp_root == '', 'closing the workspace unpublishes the tree'
+	assert retired_entry.retired.len == 1, 'the tree is retired for draining'
+	assert retired_entry.retired[0].root == first.temp_root
+	// Once older than any possible compiler run, an eviction pass deletes it.
+	aged_ms := time.now().unix_milli() + overlay_retired_ttl_ms() + 1
+	app.evict_expired_overlays(aged_ms)
+	assert store.entries.len == 0, 'an aged closed-workspace entry leaves the store'
+	assert !os.is_dir(first.temp_root), 'its tree is removed once no reader can use it'
+}
+
+fn test_invalidate_overlay_for_disk_change_stales_only_covering_entries() {
+	base := os.join_path(os.temp_dir(), 'vls_overlay_invalidate_${os.getpid()}')
+	proj := os.join_path(base, 'proj')
+	sub := os.join_path(proj, 'sub')
+	defer {
+		os.rmdir_all(base) or {}
+	}
+	main_content := 'module main\n\nfn main() {\n\tprintln(helper())\n}\n'
+	mut app, main_file, _ := cached_overlay_test_app(base, proj, sub, main_content)
+	defer {
+		app.drop_all_overlays()
+	}
+	first := app.prepare_line_info_overlay(main_file, proj) or {
+		assert false, 'cached overlay must succeed: ${err}'
+		return
+	}
+	mut store := app.overlay_cache_store or {
+		assert false, 'the cached path sets the store'
+		return
+	}
+	mut key := ''
+	for k in store.entries.keys() {
+		key = k
+	}
+	entry := store.entries[key] or {
+		assert false, 'the cached entry exists'
+		return
+	}
+	assert entry.built_ms > 0, 'a fresh entry is trusted'
+	// A file outside the project leaves the entry alone.
+	app.invalidate_overlay_for_disk_change(os.join_path(base, 'elsewhere.v'))
+	assert (store.entries[key] or { entry }).built_ms == entry.built_ms, 'an unrelated path invalidates nothing'
+	// A created file inside the project stales the entry, so the next
+	// request rebuilds the tree instead of refreshing the old listing.
+	app.invalidate_overlay_for_disk_change(os.join_path(proj, 'new.v'))
+	assert (store.entries[key] or { entry }).built_ms == 0, 'a disk create stales the covering entry'
+	second := app.prepare_line_info_overlay(main_file, proj) or {
+		assert false, 'overlay after invalidation must succeed: ${err}'
+		return
+	}
+	assert second.temp_root != first.temp_root, 'a staled entry rebuilds the tree'
+}
+
+fn test_invalidate_overlay_bumps_epoch_and_rebuild_reflects_disk() {
+	// A watcher invalidation bumps the store epoch so any staging build that
+	// mirrored the disk before the change discards its tree instead of
+	// publishing stale contents (the epoch guard in prepare_cached_overlay).
+	// This pins the invalidation -> epoch -> fresh-rebuild contract: after a
+	// create on disk, the rebuilt tree must carry the new listing.
+	base := os.join_path(os.temp_dir(), 'vls_overlay_epoch_${os.getpid()}')
+	proj := os.join_path(base, 'proj')
+	sub := os.join_path(proj, 'sub')
+	defer {
+		os.rmdir_all(base) or {}
+	}
+	main_content := 'module main\n\nfn main() {\n\tprintln(helper())\n}\n'
+	mut app, main_file, _ := cached_overlay_test_app(base, proj, sub, main_content)
+	defer {
+		app.drop_all_overlays()
+	}
+	first := app.prepare_line_info_overlay(main_file, proj) or {
+		assert false, 'first cached overlay must succeed: ${err}'
+		return
+	}
+	mut store := app.overlay_cache_store or {
+		assert false, 'the cached path sets the store'
+		return
+	}
+	epoch_before := store.epoch
+	// A create inside the project stales the entry and bumps the epoch, so a
+	// staging build in flight cannot publish its pre-change tree as fresh.
+	new_file := os.join_path(os.dir(main_file), 'added.v')
+	interop_test_must_write_file(new_file, 'module main\n\nfn added() {}\n')
+	app.invalidate_overlay_for_disk_change(new_file)
+	assert store.epoch > epoch_before, 'a disk change bumps the overlay epoch'
+	second := app.prepare_line_info_overlay(main_file, proj) or {
+		assert false, 'overlay after invalidation must succeed: ${err}'
+		return
+	}
+	assert second.temp_root != first.temp_root, 'the staled entry rebuilds the tree'
+	added_copy := os.join_path(os.dir(second.temp_source_file), os.file_name(new_file))
+	assert os.exists(added_copy), 'the rebuilt tree carries the new disk listing'
+}
+
+fn test_prepare_cached_overlay_hit_preserves_build_time() {
+	// The overlay TTL is anchored to the build: a cache hit reuses the tree
+	// without refreshing its deadline. Refreshing it on every hit would let
+	// requests less than one TTL apart keep a stale symlinked listing (a new
+	// or deleted `.v` sibling on disk) alive indefinitely.
+	base := os.join_path(os.temp_dir(), 'vls_overlay_ttl_${os.getpid()}')
+	proj := os.join_path(base, 'proj')
+	sub := os.join_path(proj, 'sub')
+	defer {
+		os.rmdir_all(base) or {}
+	}
+	main_content := 'module main\n\nfn main() {\n\tprintln(helper())\n}\n'
+	mut app, main_file, _ := cached_overlay_test_app(base, proj, sub, main_content)
+	defer {
+		app.drop_all_overlays()
+	}
+	first := app.prepare_line_info_overlay(main_file, proj) or {
+		assert false, 'first cached overlay must succeed: ${err}'
+		return
+	}
+	mut store := app.overlay_cache_store or {
+		assert false, 'the cached path sets the store'
+		return
+	}
+	mut key := ''
+	for k in store.entries.keys() {
+		key = k
+	}
+	entry := store.entries[key] or {
+		assert false, 'the cached entry exists'
+		return
+	}
+	// Age the entry within the TTL, so the next request still hits the cache
+	// but a refresh of the deadline would show.
+	aged_ms := time.now().unix_milli() - 1000
+	store.entries[key] = OverlayCacheEntry{
+		...entry
+		built_ms: aged_ms
+	}
+	second := app.prepare_line_info_overlay(main_file, proj) or {
+		assert false, 'second cached overlay must succeed: ${err}'
+		return
+	}
+	assert second.temp_root == first.temp_root, 'the second request hits the cache'
+	assert (store.entries[key] or { entry }).built_ms == aged_ms, 'a hit preserves the build time instead of refreshing the TTL'
+	assert (store.entries[key] or { entry }).used_ms > aged_ms, 'a hit refreshes the idle clock used for eviction'
+}
+
+fn test_tcp_disconnect_teardown_joins_line_info_workers() {
+	// The request loop joins async line-info workers before it tears the
+	// session down, and the TCP handler joins again before it closes the
+	// connection: a client that disconnects mid-compile must never leave a
+	// worker writing through the snapshot's `tcp_conn` pointer afterwards.
+	// Joining twice is safe (the second join returns at once).
+	mut app := &App{
+		line_info_cancels: map[string]&CancelFlag{}
+	}
+	flag := &CancelFlag{}
+	app.line_info_cancels['9'] = flag
+	app.line_info_workers.add(1)
+	app.line_info_workers.done()
+	app.cancel_and_join_line_info_workers()
+	assert flag.is_cancelled(), 'teardown cancels the in-flight worker flag'
+	app.cancel_and_join_line_info_workers()
+}
+
+fn test_missing_line_info_checker_warning_pairing() {
+	// The detector and the user-facing repair stay paired: the output an older
+	// launcher prints when no checker is available is recognized, and the
+	// warning names the repair. Windows-compatible (no compiler stub); the Unix
+	// stub test covers the end-to-end retire.
+	assert compiler_reports_missing_compat_compiler('`-vls-mode` requires the compatibility compiler, but no usable fallback was found; run `make v1` now...')
+	mut app := &App{
+		capture_output: true
+	}
+	app.report_missing_compatibility_compiler()
+	assert app.captured_output.len == 1, 'the repair is reported once'
+	assert app.captured_output[0].contains('-vls-mode'), 'the repair names the line-info options'
+	assert app.captured_output[0].contains('VLS_V_COMMAND'), 'the repair names `VLS_V_COMMAND`'
+}
+
+fn test_prepare_cached_overlay_isolates_concurrent_snapshots() {
+	// Two async requests carry different open-file snapshots against the same
+	// root. Sharing one published tree would let the second worker's files
+	// mix with the first's: each snapshot gets its own tree, and the first
+	// tree keeps its own content instead of being overwritten in place.
+	base := os.join_path(os.temp_dir(), 'vls_cached_isolate_${os.getpid()}')
+	proj := os.join_path(base, 'proj')
+	sub := os.join_path(proj, 'sub')
+	defer {
+		os.rmdir_all(base) or {}
+	}
+	first_content := 'module main\n\nfn main() {\n\tprintln(1)\n}\n'
+	mut app, main_file, _ := cached_overlay_test_app(base, proj, sub, first_content)
+	defer {
+		app.drop_all_overlays()
+	}
+	first := app.prepare_line_info_overlay(main_file, proj) or {
+		assert false, 'first cached overlay must succeed: ${err}'
+		return
+	}
+	assert os.read_file(first.temp_source_file) or { '' } == first_content, 'the first tree holds the first snapshot'
+	second_content := 'module main\n\nfn main() {\n\tprintln(2)\n}\n'
+	main_uri := path_to_uri(main_file)
+	app.open_files[main_uri] = second_content
+	second := app.prepare_line_info_overlay(main_file, proj) or {
+		assert false, 'second cached overlay must succeed: ${err}'
+		return
+	}
+	assert second.temp_root != first.temp_root, 'a different snapshot gets its own tree, never an in-place overwrite'
+	assert os.read_file(first.temp_source_file) or { '' } == first_content, 'the first tree still holds the first snapshot for its draining reader'
+	assert os.read_file(second.temp_source_file) or { '' } == second_content, 'the second tree holds the second snapshot'
 }

@@ -318,6 +318,14 @@ fn member_receiver_type(typ string) string {
 			t = t[7..].trim_space()
 		} else if t.len > 0 && t[0] in [`&`, `?`, `!`] {
 			t = t[1..].trim_space()
+		} else if t.len > 0 && (t[0] == `'` || t[0] == `^`) {
+			// A lifetime annotation does not change the receiver's members.
+			_, life_end := leading_lifetime(t)
+			if life_end > 0 {
+				t = t[life_end..].trim_space()
+				continue
+			}
+			return t
 		} else {
 			return t
 		}
@@ -434,19 +442,19 @@ fn (mut app App) type_declaration(uri string, content string, typ string) TypeDe
 	if dir == '' || name == '' || expected_module == '' || !os.is_dir(dir) {
 		return TypeDeclaration{}
 	}
-	app.ensure_dir_shallow_indexed(dir)
+	app.ensure_dir_shallow_indexed(dir, ShallowIndexFilter{ symbol: name })
+	lex_dir := lexical_index_path(dir)
 	normalized_dir := normalized_index_path(dir)
 	for open_uri, _ in app.open_files {
-		if normalized_index_path(os.dir(uri_to_path(open_uri))) == normalized_dir {
+		// Lexical first: no real_path per open file on the hot path.
+		// The canonical fallback only runs for symlink/case aliases.
+		if same_index_dir(os.dir(uri_to_path(open_uri)), lex_dir, normalized_dir) {
 			app.reindex_uri(open_uri)
 		}
 	}
-	mut indexed_uris := app.symbol_index.keys()
-	indexed_uris.sort()
-	for indexed_uri in indexed_uris {
+	for indexed_uri in app.indexed_uris_in_dir(dir) {
 		entry := app.symbol_index[indexed_uri] or { continue }
-		if normalized_index_path(os.dir(uri_to_path(indexed_uri))) != normalized_dir
-			|| entry.module_name != expected_module {
+		if entry.module_name != expected_module {
 			continue
 		}
 		for symbol in entry.doc_symbols {
@@ -814,15 +822,11 @@ fn (mut app App) type_static_completions(uri string, content string, type_name s
 // declared_static_functions lists the `fn Type.name()` functions declared for the
 // type of `decl`.
 fn (mut app App) declared_static_functions(decl TypeDeclaration) []Detail {
-	normalized_dir := normalized_index_path(decl.dir)
 	prefix := '${decl.name}.'
 	mut items := []Detail{}
-	mut indexed_uris := app.symbol_index.keys()
-	indexed_uris.sort()
-	for indexed_uri in indexed_uris {
+	for indexed_uri in app.indexed_uris_in_dir(decl.dir) {
 		entry := app.symbol_index[indexed_uri] or { continue }
-		if normalized_index_path(os.dir(uri_to_path(indexed_uri))) != normalized_dir
-			|| entry.module_name != decl.module_name {
+		if entry.module_name != decl.module_name {
 			continue
 		}
 		source_lines := (app.index_source_for(indexed_uri) or { '' }).split_into_lines()
@@ -908,6 +912,18 @@ fn expression_start_before(line string, end int) int {
 			}
 			i = open
 		} else if c in [`'`, `"`, `\``] {
+			if c == `'` {
+				// A lifetime annotation is type syntax, not a string
+				// closer: jumping to an earlier quote would land the
+				// backward scan inside an unrelated string. Stop at the
+				// name instead, the same place a plain `&Bar` operand
+				// starts; the name was already consumed as identifier
+				// characters.
+				_, life_end := lifetime_at(line, i - 1, previous_nonspace_byte(line, i - 1))
+				if life_end > i - 1 {
+					break
+				}
+			}
 			open := line[..i - 1].last_index_u8(c)
 			if open < 0 {
 				break
@@ -990,6 +1006,16 @@ fn type_at(text string, start int) (string, int) {
 	begin := i
 	for i < text.len && text[i] in [`&`, `?`, `!`] {
 		i++
+	}
+	// A lifetime annotation qualifies the type that follows. Keep it verbatim
+	// in the rendered type so hover and signature help can display it.
+	_, life_end := lifetime_at(text, i, previous_nonspace_byte(text, i))
+	if life_end > i {
+		base, after := type_at(text, life_end)
+		if base != '' {
+			return text[begin..after], after
+		}
+		return text[begin..life_end], life_end
 	}
 	if i + 3 <= text.len && text[i..i + 3] == '...' {
 		i += 3
@@ -1118,6 +1144,16 @@ fn function_literal_type(expr string) ?string {
 fn without_trailing_comment(text string) string {
 	mut i := 0
 	for i < text.len {
+		if text[i] == `'` {
+			// A lifetime annotation is type syntax, not a string opener:
+			// skipping `'a` as a string would swallow the `//` after it
+			// or misplace where the comment starts.
+			_, life_end := lifetime_at(text, i, previous_nonspace_byte(text, i))
+			if life_end > i {
+				i = life_end
+				continue
+			}
+		}
 		if text[i] in [`'`, `"`, `\``] {
 			end := string_literal_end(text[i..]) or { return text }
 			i += end
@@ -1405,6 +1441,15 @@ fn (mut app App) postfix_type(uri string, content string, typ string, text strin
 		return '', text
 	}
 	if !after.starts_with('(') {
+		// Field chains only need the struct index. Building the whole member
+		// list for every selector also reads unrelated method declarations.
+		receiver := member_receiver_type(typ)
+		if is_type_name(receiver.all_before('[')) {
+			fields := app.indexed_struct_field_completions(uri, content, receiver)
+			if field_type := fields.field_types[name] {
+				return type_modifiers(fields.field_declared_types[name] or { '' }) + field_type, after
+			}
+		}
 		// A method named without a call is a function value.
 		if method := app.method_value_type(uri, content, typ, name) {
 			return method, after
@@ -1421,6 +1466,14 @@ fn (mut app App) postfix_type(uri string, content string, typ string, text strin
 		// `map` returns an array of whatever its callback returns.
 		result := app.callback_result_type(uri, content, elem, after[1..close], position)
 		return if result == '' { '' } else { '[]${result}' }, after[close + 1..]
+	}
+	// A named type's method can be read directly. Builtin collection methods
+	// also need their concrete element or key type substituted.
+	if is_type_name(receiver.all_before('[')) {
+		methods := app.indexed_method_symbols(uri, content, receiver, name)
+		if !methods.use_compiler && methods.locations.len == 1 && methods.items.len == 1 {
+			return qualify_member_type(signature_return_type(methods.items[0].detail), receiver), after[close + 1..]
+		}
 	}
 	return app.member_type(uri, content, typ, name), after[close + 1..]
 }

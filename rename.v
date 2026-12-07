@@ -130,7 +130,7 @@ fn (mut app App) rename_anchor(word Location, symbol string, scope IndexScope, m
 // `word`, which is then the declaration of a local or a parameter. With
 // `one_shot`, each lookup starts a compiler process of its own.
 fn (mut app App) uses_lead_back(word Location, symbol string, scope IndexScope, one_shot bool, mut cache map[string]?Location) bool {
-	candidates := app.rename_candidates(symbol, scope, word)
+	candidates := app.collect_scoped_symbol_candidates(symbol, scope, word)
 	if one_shot && candidates.len > rename_max_occurrences() {
 		return false
 	}
@@ -182,7 +182,7 @@ fn rename_max_occurrences() int {
 // interface it returns the occurrences of each implementor's method of that
 // name as well: the interface cannot keep its member while they change.
 fn (mut app App) rename_locations(target RenameTarget, scope IndexScope, request_id int, mut cache map[string]?Location) ![]Location {
-	candidates := app.rename_candidates(target.symbol, scope, target.anchor)
+	candidates := app.collect_scoped_symbol_candidates(target.symbol, scope, target.anchor)
 	max_occurrences := rename_max_occurrences()
 	if candidates.len > max_occurrences {
 		return error('`${target.symbol}` appears ${candidates.len} times in this project, more than the ${max_occurrences} a rename checks (VLS_RENAME_MAX_OCCURRENCES sets that number)')
@@ -191,7 +191,8 @@ fn (mut app App) rename_locations(target RenameTarget, scope IndexScope, request
 	mut unresolved := []Location{}
 	mut other_declarations := []Location{}
 	target_is_local := !app.is_indexed_declaration(target.anchor)
-	app.v3_prefetch_anchors(candidates, mut cache)
+	app.v3_prefetch_anchors(candidates.filter(!same_anchor_location(it, target.anchor)),
+		mut cache)
 	for cand in candidates {
 		if request_id in app.cancelled_requests {
 			return error('the rename was cancelled')
@@ -317,17 +318,21 @@ fn (mut app App) declaration_resolved(resolved Location, target RenameTarget, mu
 		target.anchor)
 }
 
-// rename_candidates returns the occurrences of `symbol` that may name the
+// collect_scoped_symbol_candidates returns the occurrences of `symbol` that may name the
 // declaration at `anchor`. A local or a parameter is seen only inside its
 // function, so only that function is searched when `anchor` is one.
-fn (mut app App) rename_candidates(symbol string, scope IndexScope, anchor Location) []Location {
-	candidates := app.collect_semantic_candidates(symbol, scope)
+fn (mut app App) collect_scoped_symbol_candidates(symbol string, scope IndexScope, anchor Location) []Location {
 	if app.is_indexed_declaration(anchor) {
-		return candidates
+		return app.collect_semantic_candidates(symbol, scope)
 	}
-	first, last := app.enclosing_fn_lines(anchor) or { return candidates }
-	return candidates.filter(it.uri == anchor.uri && it.range.start.line >= first
-		&& it.range.start.line <= last)
+	first, last := app.enclosing_fn_lines(anchor) or {
+		return app.collect_semantic_candidates(symbol, scope)
+	}
+	if !uri_is_in_index_scope(anchor.uri, scope) {
+		return []Location{}
+	}
+	positions := app.occurrences_for(anchor.uri)[symbol] or { return []Location{} }
+	return positions.filter(it.line >= first && it.line <= last).map(it.location(anchor.uri))
 }
 
 // enclosing_fn_lines returns the lines where the function whose declaration or
@@ -768,7 +773,16 @@ fn generic_list_names(header string) []string {
 			if words.len == 0 {
 				continue
 			}
-			name := words[0]
+			mut name := words[0]
+			// Lifetime parameters (`'a`) are generic parameters too, so a
+			// rename of one must reach its references but not a string literal.
+			life_name, life_end := leading_lifetime(name)
+			if life_end > 0 {
+				if life_name.len > 0 && life_name.bytes().all(is_ident_char(it)) {
+					names << life_name
+				}
+				continue
+			}
 			if name[0].is_capital() && name.bytes().all(is_ident_char(it)) {
 				names << name
 			}
@@ -783,6 +797,13 @@ fn generic_list_names(header string) []string {
 // it, and a name in the capture list of a closure is the variable it captures.
 // Both names must change together.
 fn (mut app App) canonical_declaration(loc Location, symbol string, mut cache map[string]?Location) Location {
+	// A top-level function declared here has no other declaration to name: the
+	// compiler's gd^ on it returns this same place or nothing, so asking would
+	// spend a compiler process only to come back here. Methods and fields can
+	// canonicalize to an interface member, so they keep the general path.
+	if app.is_top_level_function_declaration(loc, symbol) {
+		return loc
+	}
 	mut current := loc
 	for _ in 0 .. 4 {
 		next := app.resolve_symbol_anchor_cached(current.uri, current.range.start.line, current.range.start.char, mut
@@ -794,6 +815,22 @@ fn (mut app App) canonical_declaration(loc Location, symbol string, mut cache ma
 		current = named
 	}
 	return current
+}
+
+// is_top_level_function_declaration reports whether `loc` is a top-level
+// function of the index with the given name. Such a declaration is already
+// canonical: unlike a method or a field, it cannot resolve to an interface
+// member, so a compiler lookup there cannot change the anchor.
+fn (mut app App) is_top_level_function_declaration(loc Location, symbol string) bool {
+	for s in app.index_doc_symbols(loc.uri) {
+		if s.kind != sym_kind_function || s.name != symbol {
+			continue
+		}
+		if same_anchor_location(Location{ uri: loc.uri, range: s.selection_range }, loc) {
+			return true
+		}
+	}
+	return false
 }
 
 // is_module_line_occurrence reports whether `loc` is part of the module name in
@@ -921,6 +958,16 @@ fn code_only(content string) string {
 			open_braces[open_braces.len - 1]++
 		} else if open_quotes.len > 0 && c == `}` {
 			open_braces[open_braces.len - 1]--
+		}
+		if c == `'` {
+			// A lifetime annotation is type syntax, not a string opener:
+			// masking `&'a T` as a string would also blank the braces
+			// around it and corrupt the backward brace search below.
+			_, life_end := lifetime_at(content, i, previous_nonspace_byte(content, i))
+			if life_end > i {
+				i = life_end
+				continue
+			}
 		}
 		if c == `'` || c == `"` || c == `\`` {
 			quote = c

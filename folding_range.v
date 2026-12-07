@@ -159,7 +159,16 @@ fn line_brace_delta(line string) int {
 	mut col := 0
 	for col < n {
 		c := line[col]
-		// Skip string literals "…" and '…'.
+		// Skip string literals "…" and '…'. A lifetime annotation is
+		// type syntax: skipping `'a` as a string would drop the braces
+		// after it on the line from the fold computation.
+		if c == `'` {
+			_, life_end := lifetime_at(line, col, previous_nonspace_byte(line, col))
+			if life_end > col {
+				col = life_end
+				continue
+			}
+		}
 		if c == `"` || c == `'` {
 			quote := c
 			col++
@@ -198,12 +207,34 @@ fn line_brace_delta(line string) int {
 // whose declaration is at `fn_start_line`, using brace tracking.
 // Falls back to the last line if no matching brace is found.
 fn find_fn_body_end(lines []string, fn_start_line int) int {
+	return find_fn_body_end_in_code(source_code_lines(lines.join('\n')), fn_start_line)
+}
+
+fn find_fn_body_end_in_code(code []string, fn_start_line int) int {
+	if fn_start_line < 0 || fn_start_line >= code.len { return code.len - 1 }
 	mut depth := 0
-	for li in fn_start_line .. lines.len {
-		depth += line_brace_delta(lines[li])
-		if depth == 0 && li > fn_start_line {
-			return li
+	mut parens := 0
+	mut brackets := 0
+	mut started := false
+	for li in fn_start_line .. code.len {
+		for c in code[li] {
+			if !started {
+				if c == `(` { parens++ }
+				if c == `)` { parens-- }
+				if c == `[` { brackets++ }
+				if c == `]` { brackets-- }
+				if c == `{` && parens == 0 && brackets == 0 {
+					started = true
+					depth = 1
+				}
+			} else {
+				if c == `{` { depth++ }
+				if c == `}` {
+					depth--
+					if depth == 0 { return li }
+				}
+			}
 		}
 	}
-	return lines.len - 1
+	return code.len - 1
 }

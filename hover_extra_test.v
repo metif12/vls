@@ -161,7 +161,7 @@ fn test_hx_enum_hover_lists_its_variants() {
 	uri := uris['main.v'] or { '' }
 	assert uri != '', 'hx_enum_hover_lists_its_variants: no uri for main.v'
 	got := hx_declaration_hover(mut app, uri, hx_members_main, 'c := Color.blue', 'Color')
-	assert got == '```v\nenum Color {\n\tred\n\tgreen\n\tblue\n}\n```', got
+	assert got == '```v\nenum Color {\n\tred = 16711680\n\tgreen = 16711681\n\tblue = 4\n}\n```', got
 }
 
 fn test_hx_member_list_is_capped_at_twenty() {
@@ -243,7 +243,7 @@ fn test_hx_cross_file_function_hover_links_the_file() {
 	lib_uri := uris['area.v'] or { '' }
 	assert main_uri != '', 'hx_cross_file_function_hover_links_the_file: no uri for main.v'
 	assert lib_uri != '', 'hx_cross_file_function_hover_links_the_file: no uri for area.v'
-	app.line_info_mode = .missing
+	app.line_info_unavailable = true
 	// Asked from main.v, the declaration is in area.v: the link is its path
 	// relative to the project root.
 	got := hx_hover(mut app, main_uri, 'println(area(2))', 'area')

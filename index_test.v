@@ -137,6 +137,38 @@ fn test_index_walk_reuses_equivalent_open_document_uri() {
 	assert open_symbols[0].location.uri == open_uri
 }
 
+fn test_shallow_index_maps_parent_alias_to_open_buffer() {
+	// A shallow walk reaching the file through a parent-directory alias must
+	// still use the open buffer's URI. Constructing a second disk URI would
+	// expose both the stale disk declaration and the unsaved buffer.
+	root := index_test_tmpdir('parent_alias')
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	sub := os.join_path(root, 'sub')
+	os.mkdir_all(sub) or {
+		assert false, 'mkdir failed: ${err}'
+		return
+	}
+	util_path := os.join_path(root, 'util.v')
+	os.write_file(util_path, 'module main\n\nfn old_disk_symbol() {}\n') or {
+		assert false, 'write failed: ${err}'
+		return
+	}
+	open_uri := path_to_uri(util_path)
+	mut app := index_test_app()
+	app.open_files[open_uri] = 'module main\n\nfn new_buffer_symbol() {}\n'
+	app.reindex_uri(open_uri)
+	app.ensure_dir_shallow_indexed(os.join_path(sub, '..'))
+
+	assert open_uri in app.symbol_index
+	assert path_to_uri(os.join_path(os.join_path(sub, '..'), 'util.v')) !in app.symbol_index
+	assert app.query_workspace_symbols('old_disk_symbol').len == 0
+	new_symbols := app.query_workspace_symbols('new_buffer_symbol')
+	assert new_symbols.len == 1
+	assert new_symbols[0].location.uri == open_uri
+}
+
 fn test_index_incremental_reindex_reflects_change() {
 	mut app := index_test_app()
 	uri := 'file:///tmp/inc.v'
@@ -838,6 +870,42 @@ fn test_extract_identifier_occurrences_skips_multiline_strings() {
 	assert occ['text'].len == 2
 }
 
+// test_extract_identifier_occurrences_tracks_multiline_generic_lifetimes
+// covers the review finding: the scanner passes only the current line to
+// lifetime_at, so a `'a` opening a continuation line must fall back to the
+// previous line's trailing delimiter (`[` or `,`) instead of reading the
+// apostrophe as a string opener that would hide the declaration.
+fn test_extract_identifier_occurrences_tracks_multiline_generic_lifetimes() {
+	content := "module main\n\nfn read[\n\t'a,\n\t'b,\n\tT\n](x T) T {\n\treturn x\n}\n"
+	occ := extract_identifier_occurrences(content, .utf8)
+	assert occ['a'].len == 1, 'a lifetime on a continuation line must be indexed'
+	assert occ['a'][0].line == 3
+	assert occ['b'].len == 1
+	assert occ['b'][0].line == 4
+	assert occ['read'].len == 1
+	assert occ['x'].len == 2
+
+	// A multi-word string on a continuation line is still a string, even
+	// with a `[` trailer: only single-letter names are lifetimes there.
+	strings := "module main\n\nfn main() {\n\titems := [\n\t\t'hello',\n\t\t'world',\n\t]\n\tprintln(items)\n}\n"
+	str_occ := extract_identifier_occurrences(strings, .utf8)
+	assert 'hello' !in str_occ && 'world' !in str_occ, 'continuation-line strings must not be indexed'
+	assert str_occ['items'].len == 2
+}
+
+// test_extract_identifier_occurrences_skips_call_argument_strings checks
+// single-quoted call arguments after `(` and `,`: the immediate closing
+// quote marks them as strings, so neither a phantom lifetime nor a masked
+// rest-of-line may appear in the reference index.
+fn test_extract_identifier_occurrences_skips_call_argument_strings() {
+	content := "module main\n\nfn main() {\n\tf('a', 'b')\n\tprintln('done')\n}\n"
+	occ := extract_identifier_occurrences(content, .utf8)
+	assert 'a' !in occ && 'b' !in occ, 'call argument strings must not be lifetimes'
+	assert occ['f'].len == 1
+	assert occ['println'].len == 1
+	assert 'done' !in occ, 'string contents must not be indexed'
+}
+
 fn test_extract_identifier_occurrences_skips_rune_literals() {
 	content := 'fn f() {}\nfn main() {\n\tch := `f`\n\tprintln(ch)\n}\n'
 	occ := extract_identifier_occurrences(content, .utf16)
@@ -1430,8 +1498,7 @@ fn test_fuzzy_long_names_remain_ranked_with_bounded_on_demand_trigrams() {
 	app.open_files[uri] = 'module main\n\nfn ${long_name}() {}\n'
 	app.reindex_uri(uri)
 	assert fuzzy_trigrams(fuzzy_normalize(long_name)).len == fuzzy_trigram_max_per_symbol
-	assert app.query_workspace_symbols(long_name).any(it.name == long_name),
-		'long symbol still ranks as an exact match'
+	assert app.query_workspace_symbols(long_name).any(it.name == long_name), 'long symbol still ranks as an exact match'
 }
 
 // index_request_refresh_app returns an app whose read requests answer from the
@@ -1663,7 +1730,6 @@ fn test_background_refresh_reindexes_the_file_that_changed() {
 	assert app.symbol_index[uri_a].fingerprint == fingerprint_a, 'the untouched file still keeps its entry'
 	assert app.symbol_index.len == 2, 'the refresh added no entry, got ${app.symbol_index.len}'
 }
-
 
 // A background scan may have read stale bytes when the filesystem watcher
 // replaces or deletes that file before the scan's result reaches the App.

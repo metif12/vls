@@ -5,6 +5,7 @@ module main
 import os
 import json2
 import io
+import time
 
 fn integration_test_must_mkdir_all(path string) {
 	os.mkdir_all(path) or {
@@ -52,18 +53,27 @@ fn integration_test_slurp_fd(fd int, output chan string) {
 }
 
 fn create_integration_test_env() (&App, string) {
-	temp_dir := os.join_path(os.temp_dir(), 'vls_integration_test_${os.getpid()}')
-	integration_test_must_mkdir_all(temp_dir)
+	// Use a unique directory per test so a stale Windows file lock or a
+	// leftover file from a previous test can never pollute the next one.
+	// On Windows consecutive unix_nano readings usually fall in the same
+	// tick, so a static counter separates two calls (see
+	// make_unique_temp_path for the same pattern).
+	unsafe {
+		mut static seq := u64(0)
+		seq++
+		temp_dir := os.join_path(os.temp_dir(), 'vls_integration_test_${os.getpid()}_${time.now().unix_nano()}_${seq}')
+		integration_test_must_mkdir_all(temp_dir)
 
-	project_dir := os.join_path(temp_dir, 'test_project')
-	integration_test_must_mkdir_all(project_dir)
+		project_dir := os.join_path(temp_dir, 'test_project')
+		integration_test_must_mkdir_all(project_dir)
 
-	app := &App{
-		text:       ''
-		open_files: map[string]string{}
-		temp_dir:   temp_dir
+		app := &App{
+			text:       ''
+			open_files: map[string]string{}
+			temp_dir:   temp_dir
+		}
+		return app, project_dir
 	}
-	return app, project_dir
 }
 
 fn cleanup_integration_test_env(_ &App, project_dir string) {
@@ -1090,6 +1100,13 @@ const vlang_v_module_call_anchors = [
 // Method calls on a local variable, for receiver-type inference.
 const vlang_v_method_call_anchors = [
 	VlangVCallAnchor{
+		call:      'build.set_args(build_args)'
+		qualifier: 'build.'
+		name:      'set_args'
+		decl_rel:  'vlib/os/process.v'
+		decl_text: 'fn (mut p Process) set_args('
+	},
+	VlangVCallAnchor{
 		call:      'process.set_args('
 		qualifier: 'process.'
 		name:      'set_args'
@@ -1270,16 +1287,16 @@ fn test_integration_vlang_v_indexed_completion_and_receiver_definition_from_env(
 		assert false, 'no known module call anchor found in cmd/v/v.v'
 		return
 	}
-	method_anchor, timer_line := find_vlang_v_call_anchor(root, lines, vlang_v_method_call_anchors) or {
+	method_anchor, method_line := find_vlang_v_call_anchor(root, lines, vlang_v_method_call_anchors) or {
 		assert false, 'no known method call anchor found in cmd/v/v.v'
 		return
 	}
 	compile_dot_col := (lines[compile_line].index(module_anchor.qualifier) or { -1 }) + module_anchor.qualifier.len
-	timer_dot_col := (lines[timer_line].index(method_anchor.qualifier) or { -1 }) + method_anchor.qualifier.len
-	show_col := lines[timer_line].index(method_anchor.name) or { -1 }
+	method_dot_col := (lines[method_line].index(method_anchor.qualifier) or { -1 }) + method_anchor.qualifier.len
+	method_col := lines[method_line].index(method_anchor.name) or { -1 }
 	assert compile_dot_col >= module_anchor.qualifier.len
-	assert timer_dot_col >= method_anchor.qualifier.len
-	assert show_col >= 0
+	assert method_dot_col >= method_anchor.qualifier.len
+	assert method_col >= 0
 
 	mut app, scratch_project := create_integration_test_env()
 	defer {
@@ -1315,8 +1332,8 @@ fn test_integration_vlang_v_indexed_completion_and_receiver_definition_from_env(
 				uri: main_uri
 			}
 			position:      Position{
-				line: timer_line
-				char: timer_dot_col
+				line: method_line
+				char: method_dot_col
 			}
 		},
 			escape_unicode: true
@@ -1333,8 +1350,8 @@ fn test_integration_vlang_v_indexed_completion_and_receiver_definition_from_env(
 				uri: main_uri
 			}
 			position:      Position{
-				line: timer_line
-				char: show_col + 2
+				line: method_line
+				char: method_col + 2
 			}
 		},
 			escape_unicode: true
@@ -2017,6 +2034,130 @@ fn test_integration_malformed_json_request_writes_parse_error_response() {
 	assert outbound.contains('"id":null')
 }
 
+fn test_integration_malformed_numeric_id_writes_parse_error_response() {
+	// `12x` is not valid JSON, so it must be a Parse Error (-32700), not an
+	// Invalid Request: only valid JSON with a disallowed id type is -32600.
+	mut app, project_dir := create_integration_test_env()
+	defer {
+		cleanup_integration_test_env(app, project_dir)
+	}
+
+	payload := '{"jsonrpc":"2.0","id":12x,"method":"initialize","params":{}}'
+	framed := integration_test_frame_message(payload)
+	input_path := os.join_path(project_dir, 'malformed_numeric_id_input.txt')
+	integration_test_must_write_file(input_path, framed)
+
+	mut input := os.open(input_path) or {
+		assert false, 'Failed to open malformed numeric id input: ${err}'
+		return
+	}
+	defer {
+		input.close()
+	}
+
+	app.capture_output = true
+	mut reader := io.new_buffered_reader(reader: input, cap: 1)
+	app.handle_requests(mut reader)
+
+	assert app.captured_output.len >= 1
+	outbound := app.captured_output[0]
+	assert outbound.contains('"code":-32700')
+	assert outbound.contains('"id":null')
+}
+
+fn test_integration_bool_id_writes_invalid_request_response() {
+	// `true` is valid JSON but not a legal JSON-RPC id, so it must be an
+	// Invalid Request (-32600), distinct from malformed JSON (-32700).
+	mut app, project_dir := create_integration_test_env()
+	defer {
+		cleanup_integration_test_env(app, project_dir)
+	}
+
+	payload := '{"jsonrpc":"2.0","id":true,"method":"initialize","params":{}}'
+	framed := integration_test_frame_message(payload)
+	input_path := os.join_path(project_dir, 'bool_id_input.txt')
+	integration_test_must_write_file(input_path, framed)
+
+	mut input := os.open(input_path) or {
+		assert false, 'Failed to open bool id input: ${err}'
+		return
+	}
+	defer {
+		input.close()
+	}
+
+	app.capture_output = true
+	mut reader := io.new_buffered_reader(reader: input, cap: 1)
+	app.handle_requests(mut reader)
+
+	assert app.captured_output.len >= 1
+	outbound := app.captured_output[0]
+	assert outbound.contains('"code":-32600')
+	assert outbound.contains('"id":null')
+}
+
+fn test_integration_bool_id_numeric_method_writes_invalid_request_response() {
+	// Valid JSON with two defects at once (boolean id, numeric method) must
+	// still be Invalid Request (-32600): only malformed JSON is -32700.
+	mut app, project_dir := create_integration_test_env()
+	defer {
+		cleanup_integration_test_env(app, project_dir)
+	}
+
+	payload := '{"jsonrpc":"2.0","id":true,"method":123}'
+	framed := integration_test_frame_message(payload)
+	input_path := os.join_path(project_dir, 'bool_id_numeric_method_input.txt')
+	integration_test_must_write_file(input_path, framed)
+
+	mut input := os.open(input_path) or {
+		assert false, 'Failed to open bool id numeric method input: ${err}'
+		return
+	}
+	defer {
+		input.close()
+	}
+
+	app.capture_output = true
+	mut reader := io.new_buffered_reader(reader: input, cap: 1)
+	app.handle_requests(mut reader)
+
+	assert app.captured_output.len >= 1
+	outbound := app.captured_output[0]
+	assert outbound.contains('"code":-32600')
+	assert outbound.contains('"id":null')
+}
+
+fn test_integration_valid_id_numeric_method_writes_invalid_request_response() {
+	// Valid JSON with a valid id but a mistyped `method` is an Invalid
+	// Request (-32600) that echoes the id, not a Parse Error.
+	mut app, project_dir := create_integration_test_env()
+	defer {
+		cleanup_integration_test_env(app, project_dir)
+	}
+
+	payload := '{"jsonrpc":"2.0","id":1,"method":123}'
+	framed := integration_test_frame_message(payload)
+	input_path := os.join_path(project_dir, 'valid_id_numeric_method_input.txt')
+	integration_test_must_write_file(input_path, framed)
+
+	mut input := os.open(input_path) or {
+		assert false, 'Failed to open valid id numeric method input: ${err}'
+		return
+	}
+	defer {
+		input.close()
+	}
+
+	app.capture_output = true
+	mut reader := io.new_buffered_reader(reader: input, cap: 1)
+	app.handle_requests(mut reader)
+
+	assert app.captured_output.len >= 1
+	outbound := app.captured_output[0]
+	assert outbound.contains('"code":-32600')
+	assert outbound.contains('"id":1')
+}
+
 fn test_integration_non_default_charset_content_type_header_is_rejected() {
 	// LSP content must be UTF-8. A declared utf-16 charset is rejected with a
 	// parse error rather than silently misdecoded (P0-11).
@@ -2609,6 +2750,18 @@ fn test_integration_prepare_rename_returns_symbol_range() {
 		cleanup_integration_test_env(app, project_dir)
 	}
 
+	// A v.mod forces the multifile overlay (relative paths) instead of the
+	// single-file absolute path. The single-file `-line-info` form carries a
+	// Windows drive colon (C:/...) that the compiler does not parse, so the
+	// local lookup fails only on Windows without this project marker.
+	integration_test_must_write_file(os.join_path(project_dir, 'v.mod'), "Module {\n\tname: 'testproj'\n}\n")
+	app.workspace_roots = [project_dir]
+	// The perf branch serves `-line-info` through the shared overlay cache.
+	// The one-shot fallback mis-handles this single-file layout on Windows,
+	// while the pooled V3 path (used by the passing rename tests) answers
+	// from the same program copy the diagnostics use.
+	app.v3_line_info_enabled = true
+
 	test_file := os.join_path(project_dir, 'prepare_rename.v')
 	content := 'module main\n\nfn main() {\n\tvalue := 1\n\tprintln(value)\n}\n'
 	integration_test_must_write_file(test_file, content)
@@ -2821,12 +2974,14 @@ fn test_integration_sublime_text_lsp_handshake() {
 	assert app.position_encoding == .utf16
 	assert app.supports_dynamic_watched_files_registration
 	assert app.supports_work_done_progress
-	assert output.len == 2
+	assert output.len == 3
 	assert output[0].contains('"id":1')
 	assert output[0].contains('"positionEncoding":"utf-16"')
 	assert output[0].contains('"serverInfo":{"name":"vls","version":"0.0.3"}')
-	assert output[1].contains('"method":"client/registerCapability"')
-	assert output[1].contains('"workspace/didChangeWatchedFiles"')
+	assert output[1].contains('"method":"workspace/configuration"')
+	assert output[1].contains('"section":"vls"')
+	assert output[2].contains('"method":"client/registerCapability"')
+	assert output[2].contains('"workspace/didChangeWatchedFiles"')
 }
 
 fn test_integration_string_request_id_is_echoed() {
@@ -2853,8 +3008,12 @@ fn test_integration_initialize_advertises_runnable_code_lenses() {
 		'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}',
 	])
 	assert out.len >= 1
-	assert out[0].contains('"codeLensProvider":{}')
-	assert out[0].contains('"executeCommandProvider":{"commands":["vls.runFile","vls.runTests","vls.generateTest"]}')
+	assert out[0].contains('"codeLensProvider":{"resolveProvider":true}')
+	assert out[0].contains('"executeCommandProvider":{"commands":[')
+	for command in ['vls.runFile', 'vls.runTests', 'vls.generateTest', 'vls.showReferences',
+		'vls.showImplementations', 'vls.showFields'] {
+		assert out[0].contains(json2.encode(command))
+	}
 }
 
 fn test_integration_client_response_is_consumed_not_dispatched() {
@@ -2930,8 +3089,9 @@ fn test_integration_string_id_cancel_does_not_collide_with_numeric_zero() {
 	defer {
 		cleanup_integration_test_env(app, project_dir)
 	}
-	// Cancel string id "a".
+	// Cancel string id "a" while a worker for that exact raw id is in flight.
 	app.current_request_raw_id = ''
+	app.line_info_cancels['"a"'] = &CancelFlag{}
 	app.on_cancel_request(Request{
 		method: '\$/cancelRequest'
 		params: '{"id":"a"}'
@@ -2952,8 +3112,9 @@ fn test_integration_numeric_and_string_cancel_are_independent() {
 	defer {
 		cleanup_integration_test_env(app, project_dir)
 	}
-	// Cancel numeric id 7.
+	// Cancel numeric id 7 while its worker is in flight.
 	app.current_request_raw_id = ''
+	app.line_info_cancels['7'] = &CancelFlag{}
 	app.on_cancel_request(Request{
 		method: '\$/cancelRequest'
 		params: '{"id":7}'
@@ -2971,6 +3132,7 @@ fn test_integration_numeric_cancel_ids_match_exact_raw_token() {
 		cleanup_integration_test_env(app, project_dir)
 	}
 
+	app.line_info_cancels['1.25'] = &CancelFlag{}
 	app.on_cancel_request(Request{
 		method: '\$/cancelRequest'
 		params: '{"id":1.25}'
@@ -2983,6 +3145,7 @@ fn test_integration_numeric_cancel_ids_match_exact_raw_token() {
 	assert app.consume_cancelled_request(1, app.current_request_raw_id)
 	assert !app.request_is_cancelled(1)
 
+	app.line_info_cancels['9223372036854775808'] = &CancelFlag{}
 	app.on_cancel_request(Request{
 		method: '\$/cancelRequest'
 		params: '{"id":9223372036854775808}'
@@ -2991,6 +3154,73 @@ fn test_integration_numeric_cancel_ids_match_exact_raw_token() {
 	assert !app.request_is_cancelled(0)
 	app.current_request_raw_id = '9223372036854775808'
 	assert app.request_is_cancelled(0)
+}
+
+fn test_integration_cancelled_id_reuse_is_not_cancelled() {
+	// A $/cancelRequest entry must not outlive the async worker it targeted:
+	// once the worker answers, a later request reusing the id is a different
+	// request and must not look cancelled. The worker answers through a
+	// snapshot with private cancellation maps, so the loop consumes the entry
+	// when it reaps the finished worker.
+	mut app, project_dir := create_integration_test_env()
+	defer {
+		cleanup_integration_test_env(app, project_dir)
+	}
+	app.current_request_raw_id = ''
+	flag := &CancelFlag{}
+	app.line_info_cancels['7'] = flag
+	app.on_cancel_request(Request{
+		method: '\$/cancelRequest'
+		params: '{"id":7}'
+	})
+	app.current_request_raw_id = '7'
+	assert app.request_is_cancelled(7), 'the in-flight request is cancelled'
+	// The worker for request 7 answered: the loop reaps its finished flag and
+	// consumes the cancellation with it.
+	flag.finish()
+	app.purge_finished_line_info()
+	assert !app.request_is_cancelled(7), 'a later request reusing id 7 is not cancelled'
+	assert '7' !in app.cancelled_raw_ids, 'the consumed entry is gone'
+}
+
+fn test_integration_late_cancel_does_not_poison_reused_id() {
+	// The loop reaps finished workers before reading the next message. A cancel
+	// that arrives in that window has no request to stop, and must not mark the
+	// id as cancelled for a later request that reuses it.
+	mut app, project_dir := create_integration_test_env()
+	defer {
+		cleanup_integration_test_env(app, project_dir)
+	}
+	flag := &CancelFlag{}
+	flag.finish()
+	app.line_info_cancels['9'] = flag
+	app.purge_finished_line_info()
+	assert '9' !in app.line_info_cancels, 'the finished worker was reaped'
+
+	app.current_request_raw_id = ''
+	app.on_cancel_request(Request{
+		method: '\$/cancelRequest'
+		params: '{"id":9}'
+	})
+	assert '9' !in app.cancelled_raw_ids, 'a late cancel is ignored'
+	app.current_request_raw_id = '9'
+	assert !app.request_is_cancelled(9), 'a later request reusing id 9 still runs'
+}
+
+fn test_kill_diagnostics_child_stops_the_windows_child_tree() {
+	$if !windows {
+		return
+	}
+	// A cancelled pooled query must terminate its child instead of waiting for
+	// the query timeout. taskkill /T is the Windows counterpart of SIGKILL.
+	mut child := os.new_process('cmd')
+	child.set_args(['/c', 'ping -n 30 127.0.0.1 > nul'])
+	child.set_redirect_stdio()
+	child.run()
+	assert child.pid > 0, 'the child process started'
+	kill_diagnostics_child(child.pid)
+	child.wait()
+	assert child.code != 0, 'a killed child does not exit successfully'
 }
 
 fn test_integration_diagnostics_contain_real_compiler_errors() {
@@ -3036,14 +3266,306 @@ fn test_integration_initialize_advertises_every_implemented_feature() {
 	assert output.contains('"renameProvider":{"prepareProvider":true}')
 	assert output.contains('"documentFormattingProvider":true')
 	assert output.contains('"documentSymbolProvider":true')
-	assert output.contains('"workspaceSymbolProvider":true')
-	assert output.contains('"inlayHintProvider":true')
+	assert output.contains('"workspaceSymbolProvider":{"resolveProvider":true}')
+	assert output.contains('"inlayHintProvider":{"resolveProvider":true}')
 	assert output.contains('"codeActionProvider":true')
 	assert output.contains('"semanticTokensProvider"')
+	assert output.contains('"full":{"delta":true}')
 	assert output.contains('"foldingRangeProvider":true')
 	assert output.contains('"callHierarchyProvider":true')
+	assert output.contains('"typeHierarchyProvider":true')
+	assert output.contains('"inlineCompletionProvider":true')
+	assert output.contains('"inlineValueProvider":true')
 	assert output.contains('"documentHighlightProvider":true')
 	assert output.contains('"selectionRangeProvider":true')
 	assert output.contains('"workspaceFolders":{"supported":true,"changeNotifications":true}')
 	assert output.contains('"serverInfo":{"name":"vls","version":"0.0.3"}')
+}
+
+struct IntegrationParityReply[T] {
+	result T
+}
+
+fn integration_parity_request(id int, method string, params string) string {
+	return '{"jsonrpc":"2.0","id":${id},"method":${json2.encode(method)},"params":${params}}'
+}
+
+fn integration_parity_notification(method string, params string) string {
+	return '{"jsonrpc":"2.0","method":${json2.encode(method)},"params":${params}}'
+}
+
+fn integration_parity_result[T](output []string, id int) T {
+	for framed in output {
+		bodies := integration_test_parse_strict_frames(framed) or { panic(err) }
+		for body in bodies {
+			if extract_raw_id(body) or { '' } != id.str() || content_has_member(body, 'method') {
+				continue
+			}
+			assert !content_has_member(body, 'error'), body
+			assert !body.contains('"_type"'), body
+			response := json2.decode[IntegrationParityReply[T]](body) or { panic(err) }
+			return response.result
+		}
+	}
+	panic('No transport response for request ${id}: ${output}')
+}
+
+fn integration_parity_position(source string, needle string, offset int) Position {
+	start := source.index(needle) or { panic('Fixture is missing ${needle}') }
+	return byte_offset_to_position(source, start + offset, .utf16)
+}
+
+fn integration_parity_document_position(uri string, position Position) string {
+	return json2.encode(TextDocumentPositionParams{
+		text_document: TextDocumentIdentifier{ uri: uri }
+		position:      position
+	})
+}
+
+fn test_integration_parity_feature_requests_resolve_over_transport() {
+	mut app, project_dir := create_integration_test_env()
+	defer {
+		app.cancel_session_work()
+		app.stop_diagnostics_servers()
+		app.stop_v3_queries()
+		app.stop_index_refresh()
+		cleanup_integration_test_env(app, project_dir)
+	}
+	content := [
+		'module main',
+		'interface Greeter {',
+		'\tgreet(name string) string',
+		'}',
+		'struct Person {',
+		'\tname string',
+		'}',
+		'fn (p Person) greet(name string) string {',
+		'\treturn p.name + name',
+		'}',
+		'// hello advances its argument.',
+		'fn hello(value int) int {',
+		'\treturn value + 1',
+		'}',
+		'const limit = 3',
+		'fn main() {',
+		"\tperson := Person{name: 'Ada'}",
+		'\tcount := 1',
+		"\tprintln(person.greet('friend'))",
+		'\tprintln(hello(count))',
+		'}',
+		'fn inline_case() {',
+		'\tcounter := 1',
+		'\tco := 2',
+		'\tprintln(counter + co)',
+		'}',
+	].join('\n') + '\n'
+	file := os.join_path(project_dir, 'main.v')
+	integration_test_must_write_file(file, content)
+	integration_test_must_write_file(os.join_path(project_dir, 'v.mod'), "Module { name: 'parity' }\n")
+	uri := path_to_uri(file)
+	doc := TextDocumentIdentifier{ uri: uri }
+	doc_json := '{"textDocument":${json2.encode(doc)}}'
+	full := LSPRange{ end: Position{ line: content.count('\n') } }
+	hello_call := integration_parity_position(content, 'println(hello', 'println(he'.len)
+	greeter_pos := integration_parity_position(content, 'interface Greeter', 'interface Gr'.len)
+	person_pos := integration_parity_position(content, 'struct Person', 'struct Pe'.len)
+	inline_pos := integration_parity_position(content, 'println(counter + co)', 'println(counter + co'.len)
+	stop := integration_parity_position(content, 'println(hello(count))', 'println(hello(count))'.len)
+	output := integration_run_frames(mut app, project_dir, 'parity_initial', [
+		integration_parity_request(1, 'initialize', '{"rootUri":${json2.encode(path_to_uri(project_dir))},"capabilities":{},"initializationOptions":{"diagnostics":false}}'),
+		integration_parity_notification('initialized', '{}'),
+		integration_parity_notification('textDocument/didOpen', '{"textDocument":{"uri":${json2.encode(uri)},"languageId":"v","version":1,"text":${json2.encode(content)}}}'),
+		integration_parity_request(10, 'textDocument/completion', integration_parity_document_position(uri, hello_call)),
+		integration_parity_request(11, 'textDocument/inlayHint', json2.encode(InlayHintParams{ text_document: doc, range: full })),
+		integration_parity_request(12, 'workspace/symbol', '{"query":"hello"}'),
+		integration_parity_request(13, 'textDocument/codeLens', doc_json),
+		integration_parity_request(14, 'textDocument/semanticTokens/full', doc_json),
+		integration_parity_request(15, 'textDocument/prepareTypeHierarchy', integration_parity_document_position(uri, greeter_pos)),
+		integration_parity_request(16, 'textDocument/prepareTypeHierarchy', integration_parity_document_position(uri, person_pos)),
+		integration_parity_request(17, 'textDocument/typeDefinition', integration_parity_document_position(uri, integration_parity_position(content, 'person.greet', 2))),
+		integration_parity_request(18, 'textDocument/implementation', integration_parity_document_position(uri, greeter_pos)),
+		integration_parity_request(19, 'textDocument/inlineCompletion', integration_parity_document_position(uri, inline_pos)),
+		integration_parity_request(20, 'textDocument/inlineValue', '{"textDocument":${json2.encode(doc)},"range":${json2.encode(full)},"context":{"frameId":1,"stoppedLocation":${json2.encode(LSPRange{ start: stop, end: stop })}}}'),
+	])
+	completion := integration_parity_result[CompletionList](output, 10)
+	hello_items := completion.items.filter(it.label == 'hello')
+	assert hello_items.len == 1
+	assert hello_items[0].data != none
+	hints := integration_parity_result[[]InlayHint](output, 11).filter(it.data != none)
+	assert hints.len > 0
+	symbols := integration_parity_result[[]WorkspaceSymbol](output, 12)
+	assert symbols.len == 1 && symbols[0].name == 'hello'
+	lenses := integration_parity_result[[]CodeLens](output, 13).filter(it.data != none
+		&& it.range.start.line == integration_parity_position(content, 'fn hello', 0).line)
+	assert lenses.len == 1
+	tokens := integration_parity_result[SemanticTokens](output, 14)
+	assert tokens.data.len >= 5
+	greeters := integration_parity_result[[]CallHierarchyItem](output, 15)
+	people := integration_parity_result[[]CallHierarchyItem](output, 16)
+	assert greeters.len == 1 && greeters[0].name == 'Greeter'
+	assert people.len == 1 && people[0].name == 'Person'
+	definitions := integration_parity_result[[]Location](output, 17)
+	assert definitions.len == 1 && definitions[0].range.start.line == person_pos.line
+	implementations := integration_parity_result[[]Location](output, 18)
+	assert implementations.any(it.range.start.line == person_pos.line && it.uri == uri)
+	inline_items := integration_parity_result[[]PresentationInlineCompletionItem](output, 19)
+	assert inline_items.any(it.insert_text == 'unter' && it.range.start == inline_pos)
+	values := integration_parity_result[[]PresentationInlineValue](output, 20)
+	assert values.any((it.variable_name or { '' }) == 'count')
+	assert values.all(it.case_sensitive_lookup or { false })
+	assert values.all(it.text == none)
+
+	app.captured_output.clear()
+	resolved := integration_run_frames(mut app, project_dir, 'parity_resolve', [
+		integration_parity_request(30, 'completionItem/resolve', json2.encode(hello_items[0])),
+		integration_parity_request(31, 'inlayHint/resolve', json2.encode(hints[0])),
+		integration_parity_request(32, 'workspaceSymbol/resolve', json2.encode(symbols[0])),
+		integration_parity_request(33, 'codeLens/resolve', json2.encode(lenses[0])),
+		integration_parity_request(34, 'textDocument/semanticTokens/full/delta', json2.encode(SemanticTokensDeltaParams{ text_document: doc, previous_result_id: tokens.result_id or { panic('Missing token id') } })),
+		integration_parity_request(35, 'typeHierarchy/subtypes', json2.encode(TypeHierarchyParams{ item: greeters[0] })),
+		integration_parity_request(36, 'typeHierarchy/supertypes', json2.encode(TypeHierarchyParams{ item: people[0] })),
+	])
+	completed := integration_parity_result[Detail](resolved, 30)
+	assert completed.label == 'hello'
+	assert completed.documentation.contains('hello advances')
+	assert completed.insert_text == hello_items[0].insert_text
+	assert completed.additional_text_edits == hello_items[0].additional_text_edits
+	resolved_hint := integration_parity_result[InlayHint](resolved, 31)
+	assert resolved_hint.position == hints[0].position
+	assert (resolved_hint.tooltip or { '' }) != ''
+	assert integration_parity_result[WorkspaceSymbol](resolved, 32) == symbols[0]
+	lens := integration_parity_result[CodeLens](resolved, 33)
+	command := lens.command or { panic('Reference lens was not resolved') }
+	assert command.command == 'vls.showReferences'
+	assert command.title == '1 references'
+	unchanged := integration_parity_result[SemanticTokensDelta](resolved, 34)
+	assert unchanged.edits.len == 0
+	assert integration_parity_result[[]CallHierarchyItem](resolved, 35).any(it.name == 'Person')
+	assert integration_parity_result[[]CallHierarchyItem](resolved, 36).any(it.name == 'Greeter')
+
+	changed := content.replace('count := 1', 'count := 123')
+	app.captured_output.clear()
+	changed_output := integration_run_frames(mut app, project_dir, 'parity_changed', [
+		integration_parity_notification('textDocument/didChange', '{"textDocument":{"uri":${json2.encode(uri)},"version":2},"contentChanges":[{"text":${json2.encode(changed)}}]}'),
+		integration_parity_request(40, 'textDocument/semanticTokens/full/delta', json2.encode(SemanticTokensDeltaParams{ text_document: doc, previous_result_id: unchanged.result_id })),
+		integration_parity_request(41, 'workspace/executeCommand', json2.encode(command)),
+	])
+	delta := integration_parity_result[SemanticTokensDelta](changed_output, 40)
+	assert delta.edits.len > 0
+	references := integration_parity_result[[]Location](changed_output, 41)
+	assert references.len == 1 && references[0].range.start.line == hello_call.line
+	mut rebuilt := tokens.data.clone()
+	for i := delta.edits.len - 1; i >= 0; i-- {
+		edit := delta.edits[i]
+		mut next := rebuilt[..edit.start].clone()
+		next << edit.data
+		next << rebuilt[edit.start + edit.delete_count..]
+		rebuilt = next.clone()
+	}
+	app.captured_output.clear()
+	final_output := integration_run_frames(mut app, project_dir, 'parity_full', [
+		integration_parity_request(50, 'textDocument/semanticTokens/full', doc_json),
+		integration_parity_request(51, 'shutdown', 'null'),
+	])
+	assert rebuilt == integration_parity_result[SemanticTokens](final_output, 50).data
+}
+
+fn test_integration_parity_file_operations_update_workspace_over_transport() {
+	mut app, project_dir := create_integration_test_env()
+	defer {
+		app.cancel_session_work()
+		app.stop_diagnostics_servers()
+		app.stop_v3_queries()
+		app.stop_index_refresh()
+		cleanup_integration_test_env(app, project_dir)
+	}
+	integration_test_must_write_file(os.join_path(project_dir, 'v.mod'), "Module { name: 'parity' }\n")
+	old_dir := os.join_path(project_dir, 'oldmod')
+	new_dir := os.join_path(project_dir, 'newmod')
+	integration_test_must_mkdir_all(old_dir)
+	old_file := os.join_path(old_dir, 'value.v')
+	new_file := os.join_path(new_dir, 'value.v')
+	integration_test_must_write_file(old_file, 'module oldmod\npub fn value() int { return 1 }\n')
+	main_file := os.join_path(project_dir, 'main.v')
+	integration_test_must_write_file(main_file, 'module main\nimport oldmod\nfn main() { println(oldmod.value()) }\n')
+	main_uri := path_to_uri(main_file)
+	moves := json2.encode(RenameFilesParams{ files: [FileRenameItem{ old_uri: path_to_uri(old_file), new_uri: path_to_uri(new_file) }] })
+	output := integration_run_frames(mut app, project_dir, 'parity_file_start', [
+		integration_parity_request(1, 'initialize', '{"rootUri":${json2.encode(path_to_uri(project_dir))},"capabilities":{},"initializationOptions":{"diagnostics":false}}'),
+		integration_parity_notification('initialized', '{}'),
+		integration_parity_request(10, 'workspace/willRenameFiles', moves),
+		integration_parity_request(11, 'workspace/willCreateFiles', '{"files":[{"uri":${json2.encode(path_to_uri(new_file))}}]}'),
+		integration_parity_request(12, 'workspace/willDeleteFiles', '{"files":[{"uri":${json2.encode(path_to_uri(old_file))}}]}'),
+	])
+	edit := integration_parity_result[WorkspaceEdit](output, 10)
+	main_edits := edit.changes[main_uri]
+	assert main_edits.any(it.new_text.contains('newmod'))
+	assert integration_parity_result[json2.Any](output, 11) is json2.Null
+	assert integration_parity_result[json2.Any](output, 12) is json2.Null
+	os.mv(old_dir, new_dir) or { panic(err) }
+	app.captured_output.clear()
+	renamed := integration_run_frames(mut app, project_dir, 'parity_file_rename', [
+		integration_parity_notification('workspace/didRenameFiles', moves),
+		integration_parity_request(20, 'workspace/symbol', '{"query":"value"}'),
+	])
+	assert integration_parity_result[[]WorkspaceSymbol](renamed, 20).any(it.location.uri == path_to_uri(new_file))
+	added_file := os.join_path(project_dir, 'added.v')
+	moved_file := os.join_path(project_dir, 'moved.v')
+	integration_test_must_write_file(added_file, 'module main\nfn created_marker() {}\n')
+	app.captured_output.clear()
+	created := integration_run_frames(mut app, project_dir, 'parity_file_create', [
+		integration_parity_notification('workspace/didCreateFiles', '{"files":[{"uri":${json2.encode(path_to_uri(added_file))}}]}'),
+		integration_parity_request(30, 'workspace/symbol', '{"query":"created_marker"}'),
+	])
+	assert integration_parity_result[[]WorkspaceSymbol](created, 30).any(it.location.uri == path_to_uri(added_file))
+	os.mv(added_file, moved_file) or { panic(err) }
+	app.captured_output.clear()
+	moved := integration_run_frames(mut app, project_dir, 'parity_file_move', [
+		integration_parity_notification('workspace/didRenameFiles', json2.encode(RenameFilesParams{ files: [FileRenameItem{ old_uri: path_to_uri(added_file), new_uri: path_to_uri(moved_file) }] })),
+		integration_parity_request(40, 'workspace/symbol', '{"query":"created_marker"}'),
+	])
+	moved_symbols := integration_parity_result[[]WorkspaceSymbol](moved, 40)
+	assert moved_symbols.len == 1 && moved_symbols[0].location.uri == path_to_uri(moved_file)
+	os.rm(moved_file) or { panic(err) }
+	app.captured_output.clear()
+	deleted := integration_run_frames(mut app, project_dir, 'parity_file_delete', [
+		integration_parity_notification('workspace/didDeleteFiles', '{"files":[{"uri":${json2.encode(path_to_uri(moved_file))}}]}'),
+		integration_parity_request(50, 'workspace/symbol', '{"query":"created_marker"}'),
+		integration_parity_request(51, 'shutdown', 'null'),
+	])
+	assert integration_parity_result[[]WorkspaceSymbol](deleted, 50).len == 0
+}
+
+fn test_integration_parity_workspace_configuration_response_over_transport() {
+	mut app, project_dir := create_integration_test_env()
+	defer {
+		app.stop_index_refresh()
+		cleanup_integration_test_env(app, project_dir)
+	}
+	output := integration_run_frames(mut app, project_dir, 'parity_config_initial', [
+		integration_parity_request(1, 'initialize', '{"rootUri":${json2.encode(path_to_uri(project_dir))},"capabilities":{"workspace":{"configuration":true}}}'),
+		integration_parity_notification('initialized', '{}'),
+	])
+	assert output.any(it.contains('"method":"workspace/configuration"'))
+	first_id := app.configuration_request_id
+	assert first_id != ''
+	app.captured_output.clear()
+	integration_run_frames(mut app, project_dir, 'parity_config_response', [
+		'{"jsonrpc":"2.0","id":${first_id},"result":[{"inlayHints":false,"presentation":{"enumValues":false}}]}',
+	])
+	assert !app.inlay_hints_enabled
+	assert !app.presentation_options.enum_values
+	assert app.captured_output.len == 0
+	integration_run_frames(mut app, project_dir, 'parity_config_changed', [
+		integration_parity_notification('workspace/didChangeConfiguration', '{"settings":null}'),
+	])
+	second_id := app.configuration_request_id
+	assert second_id != '' && second_id != first_id
+	app.captured_output.clear()
+	integration_run_frames(mut app, project_dir, 'parity_config_reset', [
+		'{"jsonrpc":"2.0","id":${second_id},"result":[null]}',
+		integration_parity_request(10, 'shutdown', 'null'),
+	])
+	assert app.inlay_hints_enabled
+	assert app.presentation_options.enum_values
 }

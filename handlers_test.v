@@ -517,6 +517,38 @@ fn test_diagnostics_scheduler_invalidates_only_changed_document() {
 	assert !scheduler.is_current('file:///b.v', global_b, generation_b)
 }
 
+fn test_diagnostics_scheduler_stale_job_keeps_program_members() {
+	// A job that goes stale after publishing must not overwrite the program
+	// member set a newer check recorded: the newer check would diff against
+	// the stale set and miss clearing diagnostics for files that left the
+	// program. The swap runs under the same lock as the currency check.
+	mut scheduler := new_diagnostics_scheduler()
+	program_dir := '/proj'
+	uri_a := 'file:///proj/a.v'
+	uri_b := 'file:///proj/b.v'
+	app := create_test_app()
+	defer {
+		cleanup_test_app(app)
+	}
+	global_first, generation_first := scheduler.next_generation(uri_a)
+	current := DiagnosticsJob{
+		uri:               uri_a
+		global_generation: global_first
+		generation:        generation_first
+		project_key:       'proj'
+		write_mutex:       app.write_mutex
+	}
+	left := scheduler.swap_program_members_if_current(current, program_dir, [uri_a, uri_b])
+	assert left == []
+	// An edit arrives while the stale job's clearing publishes are refused:
+	// the job is no longer current.
+	tickets := scheduler.begin_project_mutation('proj', uri_a, [])
+	assert tickets.len > 0
+	stale_left := scheduler.swap_program_members_if_current(current, program_dir, [uri_a])
+	assert stale_left == [], 'a stale job swaps nothing and reports no departures'
+	assert (scheduler.program_members[program_dir] or { []string{} }) == [uri_a, uri_b], 'the stale swap keeps the current member set'
+}
+
 fn test_diagnostics_scheduler_coalesces_pending_jobs() {
 	mut app := create_test_app()
 	defer {
@@ -830,6 +862,213 @@ fn test_diagnostics_scheduler_requeues_job_after_watched_file_change() {
 	}
 	assert new_job_a.project_generation > old_job_a.project_generation
 	assert new_job_a.project_generations[app.generation_key(uri_a)] > old_cache_generation
+}
+
+fn test_diagnostics_fingerprint_memo_invalidation() {
+	mut scheduler := new_diagnostics_scheduler()
+	scheduler.file_list_cache['/root'] = FileListEntry{
+		files:    ['/root/a.v']
+		at_ms:    1
+		complete: true
+		valid:    true
+	}
+	scheduler.content_memo['/root/a.v'] = ContentMemo{
+		valid: true
+		hash:  7
+		len:   3
+		inode: 1
+		size:  3
+		mtime: 1
+	}
+	epoch := scheduler.memo_epoch
+
+	warm_files := scheduler.file_list_cache.clone()
+	assert '/root' in warm_files
+	assert '/root/a.v' in scheduler.content_memo
+
+	scheduler.forget_diagnostics_memo()
+	assert scheduler.memo_epoch == epoch + 1
+	assert scheduler.file_list_cache.len == 0
+	assert scheduler.content_memo.len == 0
+	// A worker that started before the change keeps its private copies; the
+	// epoch guard in run_diagnostics_job discards them at write-back.
+	assert '/root' in warm_files
+}
+
+fn test_diagnostics_content_memo_invalidation_keeps_listing() {
+	mut scheduler := new_diagnostics_scheduler()
+	scheduler.file_list_cache['/root'] = FileListEntry{
+		files:    ['/root/a.v', '/root/b.v']
+		at_ms:    1
+		complete: true
+		valid:    true
+	}
+	scheduler.content_memo['/root/a.v'] = ContentMemo{
+		valid: true
+		hash:  7
+		len:   3
+		inode: 1
+		size:  3
+		mtime: 1
+	}
+	scheduler.content_memo['/root/b.v'] = ContentMemo{
+		valid: true
+		hash:  9
+		len:   3
+		inode: 2
+		size:  3
+		mtime: 1
+	}
+	epoch := scheduler.memo_epoch
+	warm_files := scheduler.file_list_cache.clone()
+	warm_content := scheduler.content_memo.clone()
+
+	scheduler.forget_content_memo_for('/root/a.v')
+	assert scheduler.memo_epoch == epoch + 1, 'the epoch must move so an older worker cannot write back'
+	assert '/root/a.v' !in scheduler.content_memo, 'the changed file loses its hash'
+	assert '/root/b.v' in scheduler.content_memo, 'an unchanged file keeps its hash'
+	assert scheduler.file_list_cache.len == 1 && '/root' in scheduler.file_list_cache, 'a content-only change keeps the listing'
+	assert '/root/a.v' in warm_content && '/root' in warm_files, 'a worker that started earlier keeps its private copies'
+}
+
+fn test_watcher_change_invalidates_content_memo_but_keeps_listing() {
+	mut app := create_test_app()
+	defer {
+		app.cancel_all_scheduled_diagnostics()
+		cleanup_test_app(app)
+	}
+	mut scheduler := new_diagnostics_scheduler()
+	scheduler.paused = true
+	app.diagnostics_scheduler = scheduler
+
+	project_dir := os.join_path(app.temp_dir, 'watched_content_memo')
+	must_mkdir_all(project_dir)
+	main_path := os.join_path(project_dir, 'main.v')
+	sibling_path := os.join_path(project_dir, 'sibling.v')
+	old_text := 'module main\n\nfn answer() {}\n'
+	new_text := 'module main\n\nfn broken() {}\n'
+	assert old_text.len == new_text.len, 'the rename must be length preserving'
+	must_write_file(main_path, 'module main\n\nfn main() { answer() }\n')
+	must_write_file(sibling_path, old_text)
+	mut old_info := os.stat(sibling_path)!
+	os.utime(sibling_path, old_info.atime, old_info.mtime)!
+	old_info = os.stat(sibling_path)!
+	sibling_key := normalize_overlay_path(sibling_path)
+	stale_memo := ContentMemo{
+		valid: true
+		hash:  diag_content_hash(old_text)
+		len:   old_text.len
+		inode: old_info.inode
+		size:  old_info.size
+		mtime: old_info.mtime
+	}
+	listing := FileListEntry{
+		files:    [main_path, sibling_path]
+		at_ms:    time.now().unix_milli()
+		complete: true
+		valid:    true
+	}
+	app.content_memo[sibling_key] = stale_memo
+	app.file_list_cache[project_dir] = listing
+	// The scheduler keeps the warm memo between jobs; each worker clones it.
+	scheduler.file_list_cache[project_dir] = listing
+	scheduler.content_memo[sibling_key] = stale_memo
+	mut warm_worker := App{
+		open_files:      map[string]string{}
+		content_memo:    map[string]ContentMemo{}
+		file_list_cache: map[string]FileListEntry{}
+	}
+	warm_worker.content_memo[sibling_key] = stale_memo
+	warm_worker.file_list_cache[project_dir] = listing
+	stale_fingerprint := warm_worker.program_content_fingerprint(project_dir)
+
+	must_write_file(sibling_path, new_text)
+	// Pin the whole-second mtime and keep the length identical: only the
+	// watcher notification can tell the memo that these bytes changed.
+	os.utime(sibling_path, old_info.atime, old_info.mtime)!
+	new_info := os.stat(sibling_path)!
+	assert new_info.size == old_info.size && new_info.mtime == old_info.mtime
+		&& new_info.inode == old_info.inode, 'the stat gate must stay green'
+
+	app.on_did_change_watched_files(Request{
+		params: json2.encode(DidChangeWatchedFilesParams{
+			changes: [FileEvent{
+				uri:        path_to_uri(sibling_path)
+				event_type: 2
+			}]
+		})
+	})
+
+	mut fresh_worker := App{
+		open_files: map[string]string{}
+	}
+	scheduler.mutex.lock()
+	fresh_worker.content_memo = scheduler.content_memo.clone()
+	fresh_worker.file_list_cache = scheduler.file_list_cache.clone()
+	epoch_after := scheduler.memo_epoch
+	scheduler.mutex.unlock()
+
+	assert sibling_key !in fresh_worker.content_memo, 'the changed file must lose its cached hash'
+	assert project_dir in fresh_worker.file_list_cache, 'a content-only change keeps the cached listing'
+	assert epoch_after > 0, 'the epoch must advance so an older worker cannot write back'
+	fresh_fingerprint := fresh_worker.program_content_fingerprint(project_dir)
+	assert fresh_fingerprint != stale_fingerprint, 'the fingerprint must follow the new bytes'
+	mut reference := App{
+		open_files:      map[string]string{}
+		content_memo:    map[string]ContentMemo{}
+		file_list_cache: map[string]FileListEntry{}
+	}
+	reference.file_list_cache[project_dir] = listing
+	assert fresh_fingerprint == reference.program_content_fingerprint(project_dir), 'the worker must hash the current file contents'
+}
+
+fn test_watcher_change_only_fast_checks_the_changed_document() {
+	mut app := create_test_app()
+	defer {
+		app.cancel_all_scheduled_diagnostics()
+		cleanup_test_app(app)
+	}
+	mut scheduler := new_diagnostics_scheduler()
+	scheduler.paused = true
+	app.diagnostics_scheduler = scheduler
+	project_dir := os.join_path(app.temp_dir, 'watched_fast_scope')
+	must_mkdir_all(project_dir)
+	path_a := os.join_path(project_dir, 'a.v')
+	path_b := os.join_path(project_dir, 'b.v')
+	uri_a := path_to_uri(path_a)
+	uri_b := path_to_uri(path_b)
+	content_a := 'module main\n\nfn a() {}\n'
+	content_b := 'module main\n\nfn b() {}\n'
+	must_write_file(path_a, content_a)
+	must_write_file(path_b, content_b)
+	app.open_files[uri_a] = content_a
+	app.open_files[uri_b] = content_b
+
+	app.on_did_change_watched_files(Request{
+		params: json2.encode(DidChangeWatchedFilesParams{
+			changes: [FileEvent{
+				uri:        uri_b
+				event_type: 2
+			}]
+		})
+	})
+
+	scheduler.mutex.lock()
+	defer {
+		scheduler.mutex.unlock()
+	}
+	mut sibling_fast := 0
+	mut changed_fast := 0
+	for _, job in scheduler.pending_jobs {
+		if job.uri == uri_a && job.kind == .fast {
+			sibling_fast++
+		}
+		if job.uri == uri_b && job.kind == .fast {
+			changed_fast++
+		}
+	}
+	assert sibling_fast == 0, 'an unchanged sibling must not be fast-checked'
+	assert changed_fast == 1, 'the changed document must still be fast-checked'
 }
 
 fn test_diagnostics_scheduler_requeues_active_sibling() {
@@ -1900,6 +2139,8 @@ fn test_resolve_indexed_definition_preserves_grouped_import_through_block_commen
 		return
 	}
 
+	// The alias is shadowed by `fn util()` in the same file, so definition
+	// defers to the compiler even though the module itself is resolvable.
 	location := app.resolve_indexed_definition(uri, Position{
 		line: 6
 		char: alias_col + 2
@@ -2334,6 +2575,115 @@ fn test_resolve_indexed_definition_defers_multiline_compile_time_condition() {
 	assert location == none
 }
 
+fn test_semantic_fast_defers_multiline_parameter_binding() {
+	// The binding scanner records a multiline parameter on the `fn` line, while
+	// its own declaration has no `fn` on its line. The lexical fast path cannot
+	// prove identity between the two occurrences, so both must defer.
+	mut app := create_test_app()
+	defer {
+		cleanup_test_app(app)
+	}
+	app.capture_output = true
+	content := 'module main\n\nfn show(\n\tvalue int,\n) {\n\tprintln(value)\n}\n'
+	test_dir := os.join_path(app.temp_dir, 'fast_multiline_param')
+	must_mkdir_all(test_dir)
+	test_file := os.join_path(test_dir, 'main.v')
+	must_write_file(test_file, content)
+	uri := path_to_uri(test_file)
+	app.open_files[uri] = content
+	lines := content.split_into_lines()
+	decl_line := 3
+	use_line := 5
+	decl_col := lines[decl_line].index('value') or {
+		assert false, 'missing parameter declaration'
+		return
+	}
+	use_col := lines[use_line].index('value') or {
+		assert false, 'missing body use'
+		return
+	}
+	decl_anchor := Location{
+		uri:   uri
+		range: LSPRange{
+			start: Position{ line: decl_line, char: decl_col }
+			end:   Position{ line: decl_line, char: decl_col + 5 }
+		}
+	}
+	use_anchor := Location{
+		uri:   uri
+		range: LSPRange{
+			start: Position{ line: use_line, char: use_col }
+			end:   Position{ line: use_line, char: use_col + 5 }
+		}
+	}
+	anchor_keys := app.visible_binding_keys(lines, decl_anchor.range.start, 'value')
+	use_keys := app.visible_binding_keys(lines, use_anchor.range.start, 'value')
+	assert anchor_keys.len == 0, 'the declaration truncates its own header parse'
+	assert use_keys.len == 1, 'the body use sees the parameter on the fn line'
+	assert !is_fn_parameter_highlight(lines[decl_line], decl_col, decl_col + 5)
+	assert source_occurrence_has_type_suffix(lines, decl_line, decl_col + 5)
+	// Selecting the declaration defers every candidate in the caller.
+	assert semantic_anchor_is_unresolved(mut app, uri, lines, decl_line, decl_col, decl_col + 5), 'the multiline parameter anchor must defer'
+	mut snaps := map[string]SemanticFileSnapshot{}
+	decl_cand := Location{
+		uri:   uri
+		range: LSPRange{ start: decl_anchor.range.start, end: decl_anchor.range.end }
+	}
+	assert app.semantic_candidate_fast('value', use_anchor, use_keys, false, false,
+		use_col, decl_cand, mut snaps, false) == none, 'the multiline declaration must defer'
+}
+
+fn test_semantic_fast_defers_compile_time_condition() {
+	// `$if linux` names the target platform, not the same-named local. The
+	// compiler-free index path already excludes it; the local fast path must
+	// defer too instead of accepting it as a local reference.
+	mut app := create_test_app()
+	defer {
+		cleanup_test_app(app)
+	}
+	app.capture_output = true
+	content := 'module main\n\nfn main() {\n\tlinux := 1\n\t\$if linux {\n\t\tprintln(linux)\n\t}\n}\n'
+	test_dir := os.join_path(app.temp_dir, 'fast_compile_time_condition')
+	must_mkdir_all(test_dir)
+	test_file := os.join_path(test_dir, 'main.v')
+	must_write_file(test_file, content)
+	uri := path_to_uri(test_file)
+	app.open_files[uri] = content
+	lines := content.split_into_lines()
+	decl_line := 3
+	cond_line := 4
+	decl_col := lines[decl_line].index('linux') or {
+		assert false, 'missing local declaration'
+		return
+	}
+	cond_col := lines[cond_line].index('linux') or {
+		assert false, 'missing compile-time condition'
+		return
+	}
+	if_occurrences := app.occurrences_for(uri)['if'] or { []TokenOccurrence{} }
+	assert if_occurrences.len == 1
+	assert source_occurrence_is_compile_time_condition(lines, cond_line, cond_col, if_occurrences,
+		app.position_encoding)
+	anchor := Location{
+		uri:   uri
+		range: LSPRange{
+			start: Position{ line: decl_line, char: decl_col }
+			end:   Position{ line: decl_line, char: decl_col + 5 }
+		}
+	}
+	cond_cand := Location{
+		uri:   uri
+		range: LSPRange{
+			start: Position{ line: cond_line, char: cond_col }
+			end:   Position{ line: cond_line, char: cond_col + 5 }
+		}
+	}
+	mut snaps := map[string]SemanticFileSnapshot{}
+	assert app.semantic_candidate_fast('linux', anchor,
+		app.visible_binding_keys(lines, anchor.range.start, 'linux'), false, false, decl_col,
+		cond_cand, mut snaps, false) == none, 'the $if condition must defer to the compiler'
+}
+
 fn test_resolve_indexed_definition_defers_multiline_parameter_shadow() {
 	mut app := create_test_app()
 	defer {
@@ -2445,6 +2795,11 @@ fn test_active_indexed_source_file_names_applies_compiler_build_rules() {
 	// A test that cannot run on this platform is not activated by requesting it.
 	inactive_active := app.active_indexed_source_file_names(test_dir, 'sibling_${inactive_os}_test.v')
 	assert 'sibling_${inactive_os}_test.v' !in inactive_active
+	new_file := os.join_path(test_dir, 'new_sibling.v')
+	must_write_file(new_file, source)
+	assert 'new_sibling.v' in app.active_indexed_source_file_names(test_dir, '')
+	os.rm(new_file) or { panic(err) }
+	assert 'new_sibling.v' !in app.active_indexed_source_file_names(test_dir, '')
 }
 
 // V3 sets `v3_backend` for itself, and vlib keeps what only V3 builds in
@@ -3132,6 +3487,76 @@ fn test_resolve_indexed_definition_resolves_receiver_method() {
 	assert location.range.end.char == 21
 }
 
+fn test_definition_indexes_implicit_main_and_breakout_style_calls() {
+	mut app := create_test_app()
+	defer {
+		cleanup_test_app(app)
+	}
+	test_dir := os.join_path(app.temp_dir, 'breakout_style_definition')
+	render_dir := os.join_path(test_dir, 'render')
+	must_mkdir_all(render_dir)
+	render_file := os.join_path(render_dir, 'render.v')
+	render_c_file := os.join_path(render_dir, 'render.c.v')
+	unrelated_file := os.join_path(render_dir, 'unrelated.v')
+	sibling_path := os.join_path(test_dir, 'loop.v')
+	main_path := os.join_path(test_dir, 'main.v')
+	must_write_file(render_file,
+		'module render\n\npub struct Canvas {}\n\npub fn Canvas.new() Canvas {\n\treturn Canvas{}\n}\n\npub fn (c Canvas) draw() {}\n\npub fn sinf(a f32) f32 {\n\treturn a\n}\n')
+	must_write_file(render_c_file, 'module render\n\npub fn sinf(a f32) f32 {\n\treturn a\n}\n')
+	must_write_file(unrelated_file, 'module render\n\npub fn width() int {\n\treturn 10\n}\n')
+	must_write_file(sibling_path, 'module main\n\nfn step() {}\n')
+	content := 'import render as gfx\n\nstruct Game {\n\tcanvas gfx.Canvas\n}\n\nfn Game.new() &Game {\n\treturn &Game{canvas: gfx.Canvas.new()}\n}\n\n@[if wasm32_emscripten]\nfn (g &Game) draw() {\n\tg.canvas.draw()\n}\n\nfn main() {\n\tgame := Game.new()\n\tgame.draw()\n\tstep()\n\tgfx.sinf(0)\n}\n'
+	uri := path_to_uri(main_path)
+	app.open_files[uri] = content
+	lines := content.split_into_lines()
+	calls := ['\treturn &Game{canvas: gfx.Canvas.new()}', '\tg.canvas.draw()', '\tgame := Game.new()',
+		'\tgame.draw()', '\tstep()', '\tgfx.sinf(0)']
+	names := ['new', 'draw', 'new', 'draw', 'step', 'sinf']
+	targets := [path_to_uri(render_file), path_to_uri(render_file), uri, uri,
+		path_to_uri(sibling_path), path_to_uri(render_c_file)]
+	target_lines := [4, 8, 6, 11, 2, 2]
+	target_cols := [14, 18, 8, 13, 3, 7]
+	for i, call in calls {
+		line := lines.index(call)
+		col := call.index(names[i]) or { panic('missing call name') }
+		response := app.operation_at_pos_indexed(.definition, Request{
+			id:     i + 1
+			params: '{"textDocument":{"uri":"${uri}"},"position":{"line":${line},"character":${col}}}'
+		})
+		assert response.done, '${call} requires the compiler'
+		result := response.resp.result
+		assert result is Location, call
+		location := result as Location
+		assert location.uri == targets[i], call
+		assert location.range.start == Position{
+			line: target_lines[i]
+			char: target_cols[i]
+		}, call
+		assert location.range.end.char == target_cols[i] + names[i].len, call
+	}
+	unrelated_uri := path_to_uri(unrelated_file)
+	assert unrelated_uri !in app.symbol_index
+	app.ensure_dir_shallow_indexed(render_dir)
+	assert unrelated_uri in app.symbol_index
+}
+
+fn test_definition_indexes_unqualified_builtin_function() {
+	mut app := create_test_app()
+	defer {
+		cleanup_test_app(app)
+	}
+	uri := path_to_uri(os.join_path(app.temp_dir, 'main.v'))
+	app.open_files[uri] = 'fn main() {\n\texit(0)\n}\n'
+	location := app.resolve_indexed_definition(uri, Position{ line: 1, char: 2 }) or {
+		assert false, 'expected native builtin definition'
+		return
+	}
+	path := uri_to_path(location.uri)
+	assert path.ends_with('.c.v')
+	assert path_is_within(path, os.join_path(find_v_dir(), 'vlib', 'builtin'))
+	assert app.source_declaration_at(location).starts_with('pub fn exit(')
+}
+
 fn test_operation_at_pos_signature_help_line_info() {
 	mut app := create_test_app()
 	defer {
@@ -3675,6 +4100,30 @@ fn test_v_error_to_lsp_diagnostic_always_error_severity() {
 	}
 	diag := v_error_to_lsp_diagnostic(v_err)
 	assert diag.severity == 1 // Always Error severity
+}
+
+fn test_v_error_to_lsp_diagnostic_omits_missing_doc_links() {
+	v_err := JsonError{
+		path:    '/test/file.v'
+		message: 'undefined variable `foo`'
+		line_nr: 1
+		col:     1
+		len:     1
+	}
+	diag := v_error_to_lsp_diagnostic(v_err)
+	assert diag.code or { '' } == 'E_CHECK_UNDEFINED_VAR'
+	assert diag.code_description == none, 'no doc page exists for agent codes yet'
+
+	linked := JsonError{
+		path:    '/test/file.v'
+		message: 'undefined variable `foo`'
+		line_nr: 1
+		col:     1
+		len:     1
+		doc_url: 'https://example.com/docs/E_CHECK_UNDEFINED_VAR'
+	}
+	linked_diag := v_error_to_lsp_diagnostic(linked)
+	assert (linked_diag.code_description or { CodeDescription{} }).href == 'https://example.com/docs/E_CHECK_UNDEFINED_VAR'
 }
 
 fn test_multifile_tracking() {
@@ -5543,8 +5992,23 @@ fn test_handle_inlay_hints_error_result_fn() {
 	response := app.handle_inlay_hints(request)
 	if response.result is []InlayHint {
 		hints := response.result
-		assert hints.len == 1
-		assert hints[0].label == ': string'
+		assert hints.len == 2
+		// Unwrapping !string keeps the variable's type hint, and the error
+		// branch receives its own hint for the implicit err binding.
+		data_hints := hints.filter(it.label == ': string')
+		assert data_hints.len == 1
+		assert data_hints[0].kind == inlay_hint_kind_type
+		assert data_hints[0].position == Position{ line: 3, char: 5 }
+		error_hints := hints.filter(it.label == ' err: IError')
+		assert error_hints.len == 1
+		assert error_hints[0].kind == inlay_hint_kind_type
+		assert error_hints[0].position == Position{ line: 3, char: 25 }
+		tooltip := error_hints[0].tooltip or { panic('Expected implicit error tooltip') }
+		assert tooltip.contains('err') && tooltip.contains('IError')
+		resolve_data := error_hints[0].data or { panic('Expected implicit error resolve data') }
+		assert resolve_data.uri == uri
+		assert resolve_data.position == error_hints[0].position
+		assert resolve_data.category == 'implicitErrors'
 	} else {
 		assert false, 'Expected []InlayHint'
 	}
@@ -5603,6 +6067,7 @@ greeting := get_greeting()
 fn inlay_hints_for_file(dir_name string, content string) []InlayHint {
 	mut app := create_test_app()
 	defer {
+		app.stop_v3_queries()
 		cleanup_test_app(app)
 	}
 	app.v3_line_info_enabled = v3_answers_inlay_hints()
@@ -5642,23 +6107,22 @@ fn inlay_hints_request(mut app App, uri string, content string) []InlayHint {
 }
 
 // compiler_supports_inlay_hints reports whether the configured V answers the
-// `-line-info file:L:ih^C` mode: its V3 with the query engine, or a V1 that was
-// patched for it. With any other compiler VLS falls back to its source
-// heuristics, so the tests that expect compiler hints are skipped. It asks the
-// compiler directly, not through VLS, so a broken VLS side makes those tests
-// fail instead of skipping them.
+// `-line-info file:L:ih^C` mode. With any other compiler VLS falls back to its
+// source heuristics, so the tests that expect compiler hints are skipped. It
+// asks the compiler directly, not through VLS, so a broken VLS side makes those
+// tests fail instead of skipping them.
 fn compiler_supports_inlay_hints() bool {
-	return compiler_answers_inlay_hints([['-new-compiler'], ['-old-compiler'], []string{}])
+	return v3_answers_inlay_hints() || compiler_answers_inlay_hints(true)
 }
 
-// v3_answers_inlay_hints reports whether the V3 of the configured V answers the
-// `ih^` mode: the tests that expect compiler hints then take them from V3, as
-// VLS does.
+// v3_answers_inlay_hints reports whether the configured V answers the `ih^`
+// mode: the tests that expect compiler hints then take them from the compiler,
+// as VLS does.
 fn v3_answers_inlay_hints() bool {
-	return compiler_answers_inlay_hints([['-new-compiler']])
+	return compiler_answers_inlay_hints(false)
 }
 
-fn compiler_answers_inlay_hints(selectors [][]string) bool {
+fn compiler_answers_inlay_hints(vls_mode bool) bool {
 	mut app := create_test_app()
 	defer {
 		cleanup_test_app(app)
@@ -5667,15 +6131,12 @@ fn compiler_answers_inlay_hints(selectors [][]string) bool {
 	must_mkdir_all(dir)
 	main_file := os.join_path(dir, 'main.v')
 	must_write_file(main_file, 'module main\n\nfn main() {\n\tx := 1\n\tprintln(x)\n}\n')
-	args := build_v_line_info_args_single(main_file, '1:ih^1', main_file)
-	for selector in selectors {
-		mut argv := selector.clone()
-		argv << args
-		if run_v_argv(argv, dir).output.contains('{"inlay_hints":') {
-			return true
-		}
+	args := if vls_mode {
+		build_v_line_info_args_single(main_file, '1:ih^1', main_file)
+	} else {
+		['-check', '-nocolor', '-line-info', '${main_file}:1:ih^1', main_file]
 	}
-	return false
+	return run_v_argv(args, dir).output.contains('{"inlay_hints":')
 }
 
 fn inlay_hint_summary(hints []InlayHint) []string {
@@ -5713,6 +6174,7 @@ fn test_inlay_hints_follow_disk_changes_in_files_that_are_not_open() {
 	}
 	mut app := create_test_app()
 	defer {
+		app.stop_v3_queries()
 		cleanup_test_app(app)
 	}
 	app.v3_line_info_enabled = v3_answers_inlay_hints()
@@ -5751,6 +6213,7 @@ fn test_inlay_hints_follow_unsaved_edits_in_other_open_files() {
 	}
 	mut app := create_test_app()
 	defer {
+		app.stop_v3_queries()
 		cleanup_test_app(app)
 	}
 	app.v3_line_info_enabled = v3_answers_inlay_hints()
@@ -5834,6 +6297,17 @@ fn test_inlay_hint_stamp_changes_with_a_closed_file_on_disk_without_watchers() {
 	app.open_files[uri] = content
 	before := app.inlay_hint_stamp(uri, content)
 	must_write_file(other_file, "module main\n\nfn value() string {\n\treturn 'one'\n}\n")
+	// The disk fingerprint is memoized per generation with a short TTL, so a
+	// silent external edit may take up to disk_fingerprint_ttl_ms to move the
+	// stamp — inside the index's own unwatched refresh window.
+	assert app.inlay_hint_stamp(uri, content) == before
+	// A session mutation (any generation bump) plus an expired TTL refreshes
+	// it, and the new file state is visible.
+	app.index_generation++
+	root := app.generation_key(uri)
+	mut memo := app.disk_fingerprint_memo[root] or { panic('the disk memo was not stored') }
+	memo.at_ms -= disk_fingerprint_ttl_ms + 1
+	app.disk_fingerprint_memo[root] = memo
 	assert app.inlay_hint_stamp(uri, content) != before
 	app.watched_files_active = true
 	watched := app.inlay_hint_stamp(uri, content)
@@ -6169,13 +6643,14 @@ fn test_import_completions_local_module() {
 }
 
 fn parse_module_member_completions(content string, public_only bool) ParsedModuleCompletionIndex {
-	return parse_module_member_completions_from_lines(source_code_lines(content), compile_time_conditional_lines(content), public_only)
+	masked := source_code_lines(content)
+	return parse_module_member_completions_from_lines(masked, conditional_lines_from_masked(masked), public_only)
 }
 
 fn source_declaration_is_compile_time_conditional(content string, declaration_line int) bool {
-	conditional_lines := compile_time_conditional_lines(content)
+	conditional_lines := conditional_lines_from_masked(source_code_lines(content))
 	return declaration_line >= 0 && declaration_line < conditional_lines.len
-		&& conditional_lines[declaration_line]
+		&& conditional_lines[declaration_line] != .none
 }
 
 fn parse_module_fn_completions(content string) []Detail {
@@ -7432,7 +7907,7 @@ fn test_hover_does_not_rush_the_pending_slow_check() {
 	// compiler-free tail of hover_result, so the scheduler state it leaves
 	// behind is the whole observation.
 	app.v3_line_info_enabled = false
-	app.line_info_mode = .missing
+	app.line_info_unavailable = true
 	mut scheduler := new_diagnostics_scheduler()
 	app.diagnostics_scheduler = scheduler
 	far_future := time.now().unix_milli() + 3600_000
@@ -8428,13 +8903,13 @@ fn test_inference_does_not_use_typed_outer_binding_for_inner_local() {
 	assert app.infer_receiver_type_at_position(uri, content, 'x', position) == 'int'
 }
 
-fn test_non_identifier_receiver_uses_compiler_fallback() {
+fn test_definition_and_completion_index_call_result_receivers() {
 	mut app := create_test_app()
 	defer {
 		cleanup_test_app(app)
 	}
 
-	test_dir := os.join_path(app.temp_dir, 'non_identifier_receiver_fallback')
+	test_dir := os.join_path(app.temp_dir, 'call_result_receiver')
 	must_mkdir_all(test_dir)
 	main_file := os.join_path(test_dir, 'main.v')
 	content := 'module main\n\nstruct Service {}\nfn (service Service) start() {}\nfn start() {}\nfn make_service() Service {\n\treturn Service{}\n}\n\nfn main() {\n\tservices := [Service{}]\n\tmake_service().sta\n\tservices[0].\n\tmake_service().start()\n}\n'
@@ -8466,12 +8941,15 @@ fn test_non_identifier_receiver_uses_compiler_fallback() {
 	assert definition_line >= 0
 	start_col := lines[definition_line].index('start') or { -1 }
 	assert start_col >= 0
-	if app.resolve_indexed_definition(uri, Position{
+	location := app.resolve_indexed_definition(uri, Position{
 		line: definition_line
 		char: start_col + 2
-	}) != none {
-		assert false, 'complex receiver definition must delegate to the compiler'
+	}) or {
+		assert false, 'expected indexed definition on a call-result receiver'
+		return
 	}
+	assert location.uri == uri
+	assert lines[location.range.start.line].starts_with('fn (service Service) start(')
 }
 
 fn test_chained_member_completion_resolves_field_type_imported_by_parent_module() {
@@ -9225,7 +9703,10 @@ fn test_conditional_structs_do_not_contribute_indexed_receiver_fields() {
 
 fn test_conditional_methods_request_receiver_completion_fallback() {
 	mut app := create_test_app()
+	// Use the editor's query path, which makes the incomplete selector parseable.
+	app.v3_line_info_enabled = true
 	defer {
+		app.stop_v3_queries()
 		cleanup_test_app(app)
 	}
 	test_dir := os.join_path(app.temp_dir, 'conditional_receiver_methods')
@@ -9462,6 +9943,264 @@ fn test_receiver_inference_uses_innermost_same_line_binding() {
 	}
 	assert location.uri == uri
 	assert location.range.start.line == lines.index('fn (value B) target() {}')
+}
+
+fn test_semantic_scan_separates_same_line_shadowed_bindings() {
+	// Two shadowing `value` bindings share one line: an occurrence anchored on
+	// the outer declaration must not resolve to the inner binding, and one
+	// anchored on the inner binding must not resolve to the outer one. A
+	// line-only fast-path match merges them.
+	mut app := create_test_app()
+	defer {
+		cleanup_test_app(app)
+	}
+	app.capture_output = true // don't write log notifications to stdout during the test
+	content := 'module main\n\nfn main() {\n\tvalue := 1; if true { value := 2; println(value) }; println(value)\n}\n'
+	test_dir := os.join_path(app.temp_dir, 'same_line_shadow_scan')
+	must_mkdir_all(test_dir)
+	main_file := os.join_path(test_dir, 'main.v')
+	must_write_file(main_file, content)
+	uri := path_to_uri(main_file)
+	app.open_files[uri] = content
+	lines := content.split_into_lines()
+	use_line := 3
+	line_text := lines[use_line]
+	outer_decl_col := line_text.index('value') or { -1 }
+	inner_decl_col := line_text.index('value := 2') or { -1 }
+	inner_use_col := line_text.index('println(value) }') or { -1 } + 'println('.len
+	outer_use_col := line_text.last_index('value)') or { -1 }
+	assert outer_decl_col == 1
+	assert inner_decl_col > outer_decl_col
+	assert inner_use_col > inner_decl_col
+	assert outer_use_col > inner_use_col
+	scope := app.index_scope_for_uri(uri)
+	outer_anchor := Location{
+		uri:   uri
+		range: LSPRange{
+			start: Position{
+				line: use_line
+				char: outer_use_col
+			}
+		}
+	}
+	outer_refs := app.search_symbol_in_dirs_semantic('value', outer_anchor, scope, 0, true)
+	mut outer_starts := []string{}
+	for loc in outer_refs {
+		outer_starts << '${loc.range.start.line}:${loc.range.start.char}'
+	}
+	outer_starts.sort()
+	assert outer_starts == ['${use_line}:${outer_decl_col}', '${use_line}:${outer_use_col}'], 'the outer anchor keeps only the outer binding: ${outer_starts}'
+	inner_anchor := Location{
+		uri:   uri
+		range: LSPRange{
+			start: Position{
+				line: use_line
+				char: inner_use_col
+			}
+		}
+	}
+	inner_refs := app.search_symbol_in_dirs_semantic('value', inner_anchor, scope, 0, true)
+	mut inner_starts := []string{}
+	for loc in inner_refs {
+		inner_starts << '${loc.range.start.line}:${loc.range.start.char}'
+	}
+	inner_starts.sort()
+	assert inner_starts == ['${use_line}:${inner_decl_col}', '${use_line}:${inner_use_col}'], 'the inner anchor keeps only the inner binding: ${inner_starts}'
+}
+
+fn test_document_highlight_separates_same_line_shadowed_bindings() {
+	// Same-line shadowing for document highlights: highlighting the outer use
+	// must not mix in the inner binding's occurrences, and vice versa.
+	mut app := create_test_app()
+	defer {
+		cleanup_test_app(app)
+	}
+	content := 'module main\n\nfn main() {\n\tvalue := 1; if true { value := 2; println(value) }; println(value)\n}\n'
+	test_dir := os.join_path(app.temp_dir, 'same_line_shadow_highlight')
+	must_mkdir_all(test_dir)
+	test_file := os.join_path(test_dir, 'main.v')
+	must_write_file(test_file, content)
+	uri := path_to_uri(test_file)
+	app.open_files[uri] = content
+	lines := content.split_into_lines()
+	use_line := 3
+	line_text := lines[use_line]
+	outer_decl_col := line_text.index('value') or { -1 }
+	inner_decl_col := line_text.index('value := 2') or { -1 }
+	inner_use_col := line_text.index('println(value) }') or { -1 } + 'println('.len
+	outer_use_col := line_text.last_index('value)') or { -1 }
+
+	outer_response := app.handle_document_highlight(Request{
+		id:     907
+		method: 'textDocument/documentHighlight'
+		params: json2.encode(DocumentHighlightParams{
+			text_document: TextDocumentIdentifier{
+				uri: uri
+			}
+			position:      Position{
+				line: use_line
+				char: outer_use_col
+			}
+		},
+			escape_unicode: true
+		)
+	})
+	assert outer_response.result is []DocumentHighlight
+	mut outer_starts := []string{}
+	for highlight in (outer_response.result as []DocumentHighlight) {
+		outer_starts << '${highlight.range.start.line}:${highlight.range.start.char}'
+	}
+	outer_starts.sort()
+	assert outer_starts == ['${use_line}:${outer_decl_col}', '${use_line}:${outer_use_col}'], 'the outer highlight keeps only the outer binding: ${outer_starts}'
+
+	inner_response := app.handle_document_highlight(Request{
+		id:     908
+		method: 'textDocument/documentHighlight'
+		params: json2.encode(DocumentHighlightParams{
+			text_document: TextDocumentIdentifier{
+				uri: uri
+			}
+			position:      Position{
+				line: use_line
+				char: inner_use_col
+			}
+		},
+			escape_unicode: true
+		)
+	})
+	assert inner_response.result is []DocumentHighlight
+	mut inner_starts := []string{}
+	for highlight in (inner_response.result as []DocumentHighlight) {
+		inner_starts << '${highlight.range.start.line}:${highlight.range.start.char}'
+	}
+	inner_starts.sort()
+	assert inner_starts == ['${use_line}:${inner_decl_col}', '${use_line}:${inner_use_col}'], 'the inner highlight keeps only the inner binding: ${inner_starts}'
+}
+
+fn test_occurrence_is_field_label() {
+	assert occurrence_is_field_label('count: 2', 5), 'colon suffix is a label'
+	assert occurrence_is_field_label('count : 2', 5), 'spaced colon is a label'
+	assert !occurrence_is_field_label('count := 1', 5), 'declaration is not a label'
+	assert !occurrence_is_field_label('count', 5), 'bare use is not a label'
+	assert !occurrence_is_field_label('println(count)', 13), 'call use is not a label'
+}
+
+fn test_semantic_scan_excludes_struct_field_labels() {
+	// A local `count` and a struct-literal label `count:` share the same
+	// visible locals, but the label references the field. The fast path must
+	// leave it to compiler verification instead of accepting it as a local.
+	mut app := create_test_app()
+	defer {
+		cleanup_test_app(app)
+	}
+	app.capture_output = true
+	content := 'module main\n\nstruct S {\n\tcount int\n}\n\nfn main() {\n\tcount := 1\n\tx := S{\n\t\tcount: 2\n\t}\n\tprintln(count)\n}\n'
+	test_dir := os.join_path(app.temp_dir, 'field_label_scan')
+	must_mkdir_all(test_dir)
+	main_file := os.join_path(test_dir, 'main.v')
+	must_write_file(main_file, content)
+	uri := path_to_uri(main_file)
+	app.open_files[uri] = content
+	lines := content.split_into_lines()
+	use_line := lines.index('\tprintln(count)')
+	assert use_line >= 0
+	use_col := lines[use_line].index('count)') or { -1 }
+	assert use_col >= 0
+	label_line := lines.index('\t\tcount: 2')
+	assert label_line >= 0
+	label_col := lines[label_line].index('count') or { -1 }
+	assert label_col >= 0
+	scope := app.index_scope_for_uri(uri)
+	anchor := Location{
+		uri:   uri
+		range: LSPRange{
+			start: Position{
+				line: use_line
+				char: use_col
+			}
+		}
+	}
+	refs := app.search_symbol_in_dirs_semantic('count', anchor, scope, 0, true)
+	mut starts := []string{}
+	for loc in refs {
+		starts << '${loc.range.start.line}:${loc.range.start.char}'
+	}
+	assert !starts.any(it.starts_with('${label_line}:')), 'field label is not a local reference: ${starts}'
+}
+
+fn test_document_highlight_excludes_struct_field_labels() {
+	// Highlighting a local must not mix in the struct-literal label of the
+	// same name, which references the field instead.
+	mut app := create_test_app()
+	defer {
+		cleanup_test_app(app)
+	}
+	content := 'module main\n\nstruct S {\n\tcount int\n}\n\nfn main() {\n\tcount := 1\n\tx := S{\n\t\tcount: 2\n\t}\n\tprintln(count)\n}\n'
+	test_dir := os.join_path(app.temp_dir, 'field_label_highlight')
+	must_mkdir_all(test_dir)
+	test_file := os.join_path(test_dir, 'main.v')
+	must_write_file(test_file, content)
+	uri := path_to_uri(test_file)
+	app.open_files[uri] = content
+	lines := content.split_into_lines()
+	use_line := lines.index('\tprintln(count)')
+	assert use_line >= 0
+	use_col := lines[use_line].index('count)') or { -1 }
+	assert use_col >= 0
+	label_line := lines.index('\t\tcount: 2')
+	assert label_line >= 0
+	response := app.handle_document_highlight(Request{
+		id:     909
+		method: 'textDocument/documentHighlight'
+		params: json2.encode(DocumentHighlightParams{
+			text_document: TextDocumentIdentifier{
+				uri: uri
+			}
+			position:      Position{
+				line: use_line
+				char: use_col
+			}
+		},
+			escape_unicode: true
+		)
+	})
+	assert response.result is []DocumentHighlight
+	mut starts := []string{}
+	for highlight in (response.result as []DocumentHighlight) {
+		starts << '${highlight.range.start.line}:${highlight.range.start.char}'
+	}
+	assert !starts.any(it.starts_with('${label_line}:')), 'field label is not highlighted as a local: ${starts}'
+}
+
+fn test_config_fingerprint_ttl_recomputes_without_watcher() {
+	// Without watcher notifications the memo would otherwise keep an old
+	// server in use indefinitely after a `v.mod` edit. Entries older than the
+	// TTL are recomputed.
+	root := os.join_path(os.temp_dir(), 'vls_config_ttl_${os.getpid()}')
+	os.mkdir_all(root) or { assert false, 'mkdir failed: ${err}' }
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	vmod := os.join_path(root, 'v.mod')
+	os.write_file(vmod, 'Module { name: a }') or { assert false, 'write failed: ${err}' }
+	mut pool := new_shared_diagnostics_server_pool()
+	defer {
+		pool.stop_all()
+	}
+	first := pool.cached_config_fingerprint(root)
+	os.write_file(vmod, 'Module { name: a_longer_name_to_change_size }') or {
+		assert false, 'rewrite failed: ${err}'
+	}
+	// Within the TTL the memo still wins, preserving the perf benefit.
+	assert pool.cached_config_fingerprint(root) == first, 'memo holds within TTL'
+	// After the TTL the changed `v.mod` is picked up again.
+	pool.config_fingerprint_ms[root] = time.now().unix_milli() - config_fingerprint_ttl_ms - 1
+	second := pool.cached_config_fingerprint(root)
+	assert second != first, 'expired memo recomputes: ${first} vs ${second}'
+	assert second == project_config_fingerprint(root), 'recomputed value matches disk'
+	pool.forget_config_fingerprints()
+	assert pool.config_fingerprints.len == 0, 'forget clears fingerprints'
+	assert pool.config_fingerprint_ms.len == 0, 'forget clears timestamps'
 }
 
 fn test_closure_parameters_are_scoped_local_completions() {
@@ -9857,6 +10596,11 @@ fn test_semantic_tokens_range_filters_by_character() {
 
 // ── code lens ────────────────────────────────────────────────────────────────
 
+fn is_run_code_lens(lens CodeLens) bool {
+	command := lens.command or { return false }
+	return command.command in ['vls.runFile', 'vls.runTests']
+}
+
 fn test_code_lens_returns_run_lens_for_main() {
 	mut app := create_test_app()
 	defer {
@@ -9880,7 +10624,7 @@ fn test_code_lens_returns_run_lens_for_main() {
 
 	assert resp.id == 810
 	assert resp.result is []CodeLens
-	lenses := resp.result as []CodeLens
+	lenses := (resp.result as []CodeLens).filter(is_run_code_lens(it))
 	assert lenses.len == 1
 	command := lenses[0].command or {
 		assert false, 'expected Run Main command'
@@ -9915,7 +10659,7 @@ fn test_code_lens_range_uses_negotiated_position_encoding() {
 		app.position_encoding = encoding
 		resp := app.handle_code_lens(request)
 		assert resp.result is []CodeLens
-		lenses := resp.result as []CodeLens
+		lenses := (resp.result as []CodeLens).filter(is_run_code_lens(it))
 		assert lenses.len == 1
 		assert lenses[0].range.start == Position{
 			line: 2
@@ -9956,7 +10700,7 @@ fn test_code_lens_returns_test_lens_for_test_fn() {
 
 	assert resp.id == 811
 	assert resp.result is []CodeLens
-	lenses := resp.result as []CodeLens
+	lenses := (resp.result as []CodeLens).filter(is_run_code_lens(it))
 	assert lenses.len == 2
 	file_command := lenses[0].command or {
 		assert false, 'expected Run File command'
@@ -9997,7 +10741,7 @@ fn test_code_lens_ignores_declarations_in_comments_and_non_test_files() {
 	})
 
 	assert resp.result is []CodeLens
-	assert (resp.result as []CodeLens).len == 0
+	assert (resp.result as []CodeLens).filter(is_run_code_lens(it)).len == 0
 }
 
 fn test_code_lens_resolve_returns_same_lens() {
@@ -12614,12 +13358,12 @@ fn main() {
 }
 "
 	}
-	// Probe the compiler, independently of VLS: older V3 versions do not yet
+	// Probe the compiler, independently of VLS: older versions do not yet
 	// accept constrained type parameters. The lexical regression above still
 	// exercises their recognition with those compilers.
 	mut probe, uris := new_rename_project_app_with(files)
 	defer { cleanup_rename_app(mut probe) }
-	checked := run_v_argv(['-new-compiler', '-check', '-nocolor', '.'],
+	checked := run_v_argv(['-check', '-nocolor', '.'],
 		os.dir(uri_to_path(uris['main.v'])))
 	if checked.exit_code != 0 { return }
 	assert rename_edits_in(files, 'main.v:7:8') == ['main.v:20:7', 'main.v:7:8']
@@ -12942,6 +13686,7 @@ fn test_document_highlight_returns_reads_and_writes() {
 	assert highlights.len == 3
 	assert highlights.filter(it.kind == doc_highlight_write).len == 2
 	assert highlights.filter(it.kind == doc_highlight_read).len == 1
+	assert !app.line_info_probe_done, 'ordinary local highlighting needs no compiler query'
 }
 
 fn test_workspace_configuration_toggles_feature_behavior() {
@@ -13116,6 +13861,13 @@ fn test_range_formatting_returns_only_contained_changed_hunk() {
 	assert edits[0].range.start.line == 3
 	assert edits[0].range.end.line == 4
 	assert edits[0].new_text == '\tx := 1\n'
+	cached := app.format_cache[uri] or { panic('range formatting did not keep its result') }
+	full, formatted := app.format_content(uri, content)
+	assert full.len == 1
+	assert formatted == cached.formatted
+	edited := content.replace('x:=1', 'x:=22')
+	_, reformatted := app.format_content(uri, edited)
+	assert reformatted.contains('x := 22')
 }
 
 fn test_range_formatting_preserves_crlf_line_endings() {
@@ -13354,9 +14106,11 @@ fn test_operator_overloads_are_not_offered_as_completions() {
 	for operator in ['+', '==', '<'] {
 		assert operator !in string_labels, string_labels.str()
 	}
-	// The compiler's list includes the operator overloads that builtin declares.
+	// Exercise compiler-backed completion at the incomplete selector too.
 	mut app := create_test_app()
+	app.v3_line_info_enabled = true
 	defer {
+		app.stop_v3_queries()
 		cleanup_test_app(app)
 	}
 	dir := os.join_path(app.temp_dir, 'compiler_operator_completion')
@@ -14588,7 +15342,7 @@ fn test_hover_shows_a_function_as_declared_without_v3() {
 	defer {
 		cleanup_test_app(app)
 	}
-	app.line_info_mode = .missing
+	app.line_info_unavailable = true
 	for want, places in function_hovers {
 		if !want.contains('fn add(') && !want.contains('fn first[') {
 			continue
@@ -15439,7 +16193,7 @@ fn test_cov_is_fn_parameter_highlight() {
 // Coverage for semantic_tokens.v.
 
 fn test_cov_semantic_token_modifiers_legend() {
-	assert semantic_token_modifiers() == ['declaration', 'readonly'], 'modifier legend'
+	assert semantic_token_modifiers() == ['declaration', 'readonly', 'defaultLibrary'], 'modifier legend'
 }
 
 fn test_cov_variable_binding_key_and_mark() {
@@ -16152,9 +16906,9 @@ fn test_cov_search_doc_in_vlib_dir() {
 	dir := os.join_path(app.temp_dir, 'covdoc')
 	must_mkdir_all(dir)
 	must_write_file(os.join_path(dir, 'mymod.v'), '// does things\nfn myhelper() int {\n\treturn 1\n}\n')
-	found := search_doc_in_vlib_dir(dir, 'myhelper')
+	found := app.search_doc_in_vlib_dir_cached(dir, 'myhelper')
 	assert found.contains('does things'), 'doc comment found'
-	assert search_doc_in_vlib_dir(dir, 'nosuchfn') == '', 'missing symbol finds nothing'
+	assert app.search_doc_in_vlib_dir_cached(dir, 'nosuchfn') == '', 'missing symbol finds nothing'
 }
 
 fn test_cov_receiver_rhs_helpers() {
@@ -16615,20 +17369,20 @@ fn test_cov_module_import_pure_helpers() {
 	future_dir := os.join_path(root, 'future')
 	must_mkdir_all(future_dir)
 	must_write_file(os.join_path(future_dir, 'future.v'), "@[deprecated_after: '2999-01-01']\nmodule future\n")
-	dep, dep_refused := module_deprecation(dep_dir)
+	dep, dep_refused := module_deprecation(dep_dir, os.ls(dep_dir) or { []string{} })
 	assert dep && !dep_refused, 'deprecated warns'
-	dated_dep, dated_refused := module_deprecation(dated_dir)
+	dated_dep, dated_refused := module_deprecation(dated_dir, os.ls(dated_dir) or { []string{} })
 	assert dated_dep && dated_refused, 'past date refuses'
-	future_dep, future_refused := module_deprecation(future_dir)
+	future_dep, future_refused := module_deprecation(future_dir, os.ls(future_dir) or { []string{} })
 	assert future_dep && !future_refused, 'future date still warns'
-	plain_dep, plain_refused := module_deprecation(m1_dir)
+	plain_dep, plain_refused := module_deprecation(m1_dir, os.ls(m1_dir) or { []string{} })
 	assert !plain_dep && !plain_refused, 'plain module is neither'
 	assert module_dir_imports(m1_dir) == ['os'], 'imports read'
 	flag_dir := os.join_path(root, 'flagged')
 	must_mkdir_all(flag_dir)
 	must_write_file(os.join_path(flag_dir, 'x_notd_flag.v'), "\$compile_error('needs -d flag')\nmodule flagged\n")
-	assert module_needs_flag(flag_dir), 'guarded file needs a flag'
-	assert !module_needs_flag(m1_dir), 'plain module needs none'
+	assert module_needs_flag(flag_dir, os.ls(flag_dir) or { []string{} }), 'guarded file needs a flag'
+	assert !module_needs_flag(m1_dir, os.ls(m1_dir) or { []string{} }), 'plain module needs none'
 	mut found := []ImportableModule{}
 	mut seen_paths := map[string]bool{}
 	mut seen_dirs := map[string]bool{}
@@ -17082,14 +17836,14 @@ fn test_inlay_hint_toggles_cover_all_configuration_shapes() {
 	assert !app.inlay_hint_toggles().variable_types, 'the nested shape applies variableTypes'
 	assert app.inlay_hint_toggles().parameter_names, 'the nested shape applies parameterNames'
 	assert app.diagnostics_enabled, 'a sibling diagnostics shape still applies'
-	// The flat boolean master switch keeps working and leaves sub-options alone.
+	// A complete flat snapshot resets omitted sub-options to their defaults.
 	app.on_did_change_configuration(Request{
 		method: 'workspace/didChangeConfiguration'
 		params: '{"settings":{"vls":{"inlayHints":false}}}'
 	})
 	assert !app.inlay_hints_enabled, 'the flat master switch still disables hints'
-	assert !app.inlay_hint_toggles().variable_types, 'the flat master switch leaves variableTypes alone'
-	assert app.inlay_hint_toggles().parameter_names, 'the flat master switch leaves parameterNames alone'
+	assert app.inlay_hint_toggles().variable_types, 'omitted variableTypes returns to its default'
+	assert app.inlay_hint_toggles().parameter_names, 'omitted parameterNames returns to its default'
 }
 
 fn test_filter_inlay_hints_by_toggles_keeps_unknown_kinds() {
@@ -17507,9 +18261,6 @@ fn test_hover_answers_from_the_index_while_a_check_is_pending() {
 	app.capture_output = true
 
 	app.write_mutex.lock()
-	// The transport is held, so nothing a deferred answer writes can land while
-	// this is checked: the only answer that exists is the one the request
-	// returns, and it is the index's.
 	response := app.operation_at_pos(.hover, budget_test_request('textDocument/hover', 1, uri))
 	assert app.captured_output.len == 0, 'nothing is written while the request is answered'
 	app.write_mutex.unlock()
@@ -17517,10 +18268,10 @@ fn test_hover_answers_from_the_index_while_a_check_is_pending() {
 	assert response.id == 1, 'the answer carries the id of the request'
 	assert response.result is Hover, 'hover answers a Hover: ${response.result}'
 	hover := response.result as Hover
-	assert hover.contents.value == '```v\nfn helper(n int) int\n```', 'the answer is the declaration the index holds: ${hover.contents.value}'
+	assert hover.contents.value == '```v\nfn helper(n int) int\n```\n\nhelper doubles a number.'
 }
 
-fn test_hover_followup_measures_the_compiler_answer_without_answering_twice() {
+fn test_indexed_function_hover_needs_no_compiler_followup() {
 	mut app := create_test_app()
 	defer {
 		cleanup_test_app(app)
@@ -17531,16 +18282,12 @@ fn test_hover_followup_measures_the_compiler_answer_without_answering_twice() {
 
 	response := app.operation_at_pos(.hover, budget_test_request('textDocument/hover', 1, uri))
 	app.write_response_or_cancelled(1, response)
-	app.wait_answer_followups()
 
-	// JSON-RPC allows one response per request: the index answers once and the
-	// follow-up only records what the compiler answer costs for the next
-	// question, sending nothing further on the same id.
 	answers := budget_test_answers(mut app, 1)
 	assert answers.len == 1, 'the request is answered once: ${answers}'
 	assert answers[0].contains('"id":1,'), 'the answer carries the id of the request: ${answers}'
 	assert answers[0].contains('fn helper(n int) int'), 'the declaration is in the answer: ${answers}'
-	assert answer_budget_key(uri, .hover) in app.compiler_answer_ms, 'the follow-up measured what the compiler answer cost'
+	assert app.compiler_answer_ms.len == 0
 }
 
 fn test_hover_does_not_answer_twice_when_no_check_is_in_flight() {
@@ -17553,18 +18300,16 @@ fn test_hover_does_not_answer_twice_when_no_check_is_in_flight() {
 
 	response := app.operation_at_pos(.hover, budget_test_request('textDocument/hover', 1, uri))
 	app.write_response_or_cancelled(1, response)
-	app.wait_answer_followups()
 
-	// No check holds the compiler, so the behaviour is what it was: the compiler
-	// answers, with the documentation the index answer has no room for.
 	assert response.result is Hover, 'hover answers a Hover: ${response.result}'
 	value := (response.result as Hover).contents.value
-	assert value.contains('helper doubles a number.'), 'the compiler answer is not deferred: ${value}'
+	assert value.contains('helper doubles a number.'), 'the indexed function includes its docs: ${value}'
+	assert app.compiler_answer_ms.len == 0
 	answers := budget_test_answers(mut app, 1)
 	assert answers.len == 1, 'one answer, as before: ${answers}'
 }
 
-fn test_definition_followup_measures_the_compiler_answer_without_answering_twice() {
+fn test_indexed_definition_needs_no_compiler_followup() {
 	mut app := create_test_app()
 	defer {
 		cleanup_test_app(app)
@@ -17578,15 +18323,11 @@ fn test_definition_followup_measures_the_compiler_answer_without_answering_twice
 	declared := response.result as Location
 	assert declared.uri == uri && declared.range.start.line == 3, 'the index points at the declaration: ${declared.range.start.line}'
 	app.write_response_or_cancelled(2, response)
-	app.wait_answer_followups()
 
-	// JSON-RPC allows one response per request: the index answers once and the
-	// follow-up only records what the compiler answer costs for the next
-	// question, sending nothing further on the same id.
 	answers := budget_test_answers(mut app, 2)
 	assert answers.len == 1, 'the request is answered once: ${answers}'
 	assert answers[0].contains('"id":2,'), 'the answer carries the id of the request: ${answers}'
-	assert answer_budget_key(uri, .definition) in app.compiler_answer_ms, 'the follow-up measured what the compiler answer cost'
+	assert app.compiler_answer_ms.len == 0
 }
 
 fn test_definition_answers_from_the_index_while_a_check_is_pending() {
@@ -17618,7 +18359,6 @@ fn test_definition_does_not_answer_twice_when_no_check_is_in_flight() {
 
 	response := app.operation_at_pos(.definition, budget_test_request('textDocument/definition', 2, uri))
 	app.write_response_or_cancelled(2, response)
-	app.wait_answer_followups()
 
 	assert response.result is Location, 'definition answers a Location: ${response.result}'
 	answers := budget_test_answers(mut app, 2)
@@ -17638,7 +18378,6 @@ fn test_completion_is_never_answered_twice_while_a_check_is_pending() {
 
 	response := app.operation_at_pos(.completion, budget_completion_request('textDocument/completion', 3, uri))
 	app.write_response_or_cancelled(3, response)
-	app.wait_answer_followups()
 
 	assert response.result is CompletionList, 'completion answers a list: ${response.result}'
 	labels := (response.result as CompletionList).items.map(it.label)
@@ -17648,7 +18387,7 @@ fn test_completion_is_never_answered_twice_while_a_check_is_pending() {
 	assert app.compiler_answer_ms.len == 0, 'completion schedules no deferred answer'
 }
 
-fn test_followup_answer_is_suppressed_when_the_request_is_cancelled() {
+fn test_cancelled_indexed_hover_returns_cancellation() {
 	mut app := create_test_app()
 	defer {
 		cleanup_test_app(app)
@@ -17658,17 +18397,15 @@ fn test_followup_answer_is_suppressed_when_the_request_is_cancelled() {
 	app.capture_output = true
 
 	response := app.operation_at_pos(.hover, budget_test_request('textDocument/hover', 4, uri))
-	// The client cancels the request while the compiler still works.
 	app.cancelled_requests[4] = true
 	app.write_response_or_cancelled(4, response)
-	app.wait_answer_followups()
 
 	answers := budget_test_answers(mut app, 4)
 	assert answers.len == 1, 'a cancelled request is answered once: ${answers}'
 	assert answers[0].contains('"code":${jsonrpc_err_request_cancelled}'), 'the cancellation is reported: ${answers[0]}'
 }
 
-fn test_a_quick_compiler_answer_is_waited_for_instead_of_doubled() {
+fn test_a_quick_compiler_answer_does_not_hold_a_request() {
 	mut app := create_test_app()
 	defer {
 		cleanup_test_app(app)
@@ -17676,23 +18413,10 @@ fn test_a_quick_compiler_answer_is_waited_for_instead_of_doubled() {
 	uri := budget_test_open(mut app, 'hover_quick', budget_test_source)
 	app.capture_output = true
 
-	// The first question measures what the compiler answer costs here.
-	first := app.operation_at_pos(.hover, budget_test_request('textDocument/hover', 5, uri))
-	assert first.result is Hover, 'hover answers a Hover: ${first.result}'
-	elapsed_ms := app.compiler_answer_ms[answer_budget_key(uri, .hover)] or { -1 }
-	assert elapsed_ms in 0 .. answer_budget_ms, 'the answer measured inside the budget: ${elapsed_ms} ms'
-
-	// A check that is now pending does not make it worth answering twice.
 	budget_test_check_in_flight(mut app, uri, .slow)
-	app.write_response_or_cancelled(5, first)
-	second := app.operation_at_pos(.hover, budget_test_request('textDocument/hover', 6, uri))
-	app.write_response_or_cancelled(6, second)
-	app.wait_answer_followups()
-
-	value := (second.result as Hover).contents.value
-	assert value.contains('helper doubles a number.'), 'a quick compiler answer is waited for: ${value}'
-	answers := budget_test_answers(mut app, 6)
-	assert answers.len == 1, 'one answer, because the compiler answer is cheap: ${answers}'
+	assert app.compiler_answer_is_held(uri, .hover)
+	app.note_compiler_answer(uri, .hover, answer_budget_ms - 1)
+	assert !app.compiler_answer_is_held(uri, .hover)
 }
 
 // renp_stub_source is the fake V compiler the pooled rename tests drive. It
@@ -18153,7 +18877,7 @@ fn test_renp_without_a_server_the_check_runs_in_a_compiler_of_its_own() {
 		&& !it.contains(' -line-info '))
 	assert checks.len >= 2, 'the check ran in no compiler of its own: ${asked.str()}'
 	for line in checks {
-		assert line == 'oneshot -new-compiler -check -nocolor .', 'the check ran another command line: ${line}'
+		assert line == 'oneshot -check -nocolor .', 'the check ran another command line: ${line}'
 	}
 }
 
@@ -18346,4 +19070,322 @@ fn test_ifr_refuses_what_it_cannot_follow() {
 	} else {
 		assert err.msg() == '`speak` is a member of the interface `Speaker` at main.v:3:15: the types that implement it must keep that name, and V does not say which types those are, so this rename could break the program', err.msg()
 	}
+}
+
+fn test_operation_at_pos_indexed_defers_narrowed_hover_to_compiler() {
+	mut app := create_test_app()
+	defer {
+		cleanup_test_app(app)
+	}
+	app.v3_line_info_enabled = true
+	test_dir := os.join_path(app.temp_dir, 'narrowed_indexed_hover')
+	must_mkdir_all(test_dir)
+	content := 'module main\n\ntype MySum = int | string\n\nfn main() {\n\tx := MySum(1)\n\ty := 7\n\tprintln(x)\n\tprintln(y)\n}\n'
+	main_file := os.join_path(test_dir, 'main.v')
+	must_write_file(main_file, content)
+	uri := path_to_uri(main_file)
+	app.open_files[uri] = content
+	app.reindex_uri(uri)
+	lines := content.split_into_lines()
+	sum_line := lines.index('\tprintln(x)')
+	assert sum_line >= 0
+	sum_col := lines[sum_line].index('x') or { -1 }
+	assert sum_col >= 0
+	sum_position := Position{
+		line: sum_line
+		char: sum_col + 1
+	}
+	binding := app.local_binding_hover(uri, sum_position) or {
+		assert false, 'expected a local binding hover for x'
+		return
+	}
+	assert app.binding_type_narrows(uri, sum_position, binding), 'a sum-typed local narrows: ${binding.contents.value}'
+	phased := app.operation_at_pos_indexed(.hover, Request{
+		id:     1
+		method: 'textDocument/hover'
+		params: json2.encode(TextDocumentPositionParams{
+			text_document: TextDocumentIdentifier{
+				uri: uri
+			}
+			position:      sum_position
+		})
+	})
+	assert !phased.done, 'a narrowed hover falls through to the compiler'
+	// A binding the compiler cannot narrow still answers from the index.
+	int_line := lines.index('\tprintln(y)')
+	assert int_line >= 0
+	int_col := lines[int_line].index('y') or { -1 }
+	assert int_col >= 0
+	int_position := Position{
+		line: int_line
+		char: int_col + 1
+	}
+	plain := app.local_binding_hover(uri, int_position) or {
+		assert false, 'expected a local binding hover for y'
+		return
+	}
+	assert !app.binding_type_narrows(uri, int_position, plain), 'an int local never narrows: ${plain.contents.value}'
+	answered := app.operation_at_pos_indexed(.hover, Request{
+		id:     2
+		method: 'textDocument/hover'
+		params: json2.encode(TextDocumentPositionParams{
+			text_document: TextDocumentIdentifier{
+				uri: uri
+			}
+			position:      int_position
+		})
+	})
+	assert answered.done, 'a plain hover still answers from the index'
+}
+
+fn test_operation_at_pos_indexed_defers_is_narrowed_hover_to_compiler() {
+	// A sum-typed value narrowed by an `is` branch reads as its broad type
+	// from the index; only the compiler knows the narrowed type, so the
+	// indexed preflight must defer to the worker instead of answering.
+	mut app := create_test_app()
+	defer {
+		cleanup_test_app(app)
+	}
+	app.v3_line_info_enabled = true
+	test_dir := os.join_path(app.temp_dir, 'is_narrowed_indexed_hover')
+	must_mkdir_all(test_dir)
+	content := 'module main\n\ntype MySum = int | string\n\nfn main() {\n\tx := MySum(1)\n\tif x is int {\n\t\tprintln(x)\n\t}\n}\n'
+	main_file := os.join_path(test_dir, 'main.v')
+	must_write_file(main_file, content)
+	uri := path_to_uri(main_file)
+	app.open_files[uri] = content
+	app.reindex_uri(uri)
+	lines := content.split_into_lines()
+	mut branch_line := -1
+	for i, line in lines {
+		if line.contains('println(x)') && i > 0 {
+			branch_line = i
+			break
+		}
+	}
+	assert branch_line >= 0, 'the narrowed use exists'
+	col := lines[branch_line].index('x') or { -1 }
+	assert col >= 0
+	pos := Position{
+		line: branch_line
+		char: col + 1
+	}
+	binding := app.local_binding_hover(uri, pos) or {
+		assert false, 'expected a local binding hover for the narrowed x'
+		return
+	}
+	assert app.binding_type_narrows(uri, pos, binding), 'an `is`-narrowed sum value narrows: ${binding.contents.value}'
+	phased := app.operation_at_pos_indexed(.hover, Request{
+		id:     1
+		method: 'textDocument/hover'
+		params: json2.encode(TextDocumentPositionParams{
+			text_document: TextDocumentIdentifier{
+				uri: uri
+			}
+			position:      pos
+		})
+	})
+	assert !phased.done, 'an `is`-narrowed hover falls through to the compiler instead of showing the broad type'
+}
+
+fn test_operation_at_pos_indexed_never_spawns_the_compiler() {
+	// The preflight phase is index-only: when the index cannot resolve a
+	// hover or signature, it defers to the async worker instead of blocking
+	// the request loop on a compiler lookup the worker would repeat. A
+	// compiler probe would move the session out of `.unknown`; staying there
+	// proves no compiler ran.
+	previous := os.getenv('VLS_V_COMMAND')
+	os.setenv('VLS_V_COMMAND', os.join_path(os.temp_dir(), 'vls_no_such_compiler'), true)
+	defer {
+		if previous == '' {
+			os.unsetenv('VLS_V_COMMAND')
+		} else {
+			os.setenv('VLS_V_COMMAND', previous, true)
+		}
+	}
+	mut app := create_test_app()
+	defer {
+		cleanup_test_app(app)
+	}
+	app.line_info_mode = .unknown
+	test_dir := os.join_path(app.temp_dir, 'indexed_preflight_no_compiler')
+	must_mkdir_all(test_dir)
+	content := 'module main\n\nfn main() {\n\tnosuchfn(1)\n}\n'
+	main_file := os.join_path(test_dir, 'main.v')
+	must_write_file(main_file, content)
+	uri := path_to_uri(main_file)
+	app.open_files[uri] = content
+	app.reindex_uri(uri)
+	// Hover over a name nothing defines: the buffer re-indexes authoritatively
+	// on query, so deleting the entry cannot simulate a miss — only a truly
+	// undefined name exercises the miss path. The compiler could answer, but
+	// the preflight must not ask it.
+	lines := content.split_into_lines()
+	call_line := lines.index('\tnosuchfn(1)')
+	assert call_line >= 0
+	call_col := lines[call_line].index('nosuchfn') or { -1 }
+	assert call_col >= 0
+	hover_pos := Position{
+		line: call_line
+		char: call_col + 1
+	}
+	// Drop the index entry so only the compiler could answer: the preflight
+	// must defer without touching it. (The open buffer re-indexes on query,
+	// so the miss holds because nosuchfn is undefined, not because the entry
+	// is gone.)
+	app.symbol_index.delete(uri)
+	phased := app.operation_at_pos_indexed(.hover, Request{
+		id:     1
+		method: 'textDocument/hover'
+		params: json2.encode(TextDocumentPositionParams{
+			text_document: TextDocumentIdentifier{
+				uri: uri
+			}
+			position:      hover_pos
+		})
+	})
+	assert !phased.done, 'an index miss defers to the worker instead of blocking the loop on the compiler'
+	assert app.line_info_mode == .unknown, 'the preflight runs no compiler probe'
+	// The same holds for signature help: an unresolvable call defers with no
+	// compiler touch.
+	sig_pos := Position{
+		line: call_line
+		char: call_col + 8
+	}
+	sig_phased := app.operation_at_pos_indexed(.signature_help, Request{
+		id:     2
+		method: 'textDocument/signatureHelp'
+		params: json2.encode(TextDocumentPositionParams{
+			text_document: TextDocumentIdentifier{
+				uri: uri
+			}
+			position:      sig_pos
+		})
+	})
+	assert !sig_phased.done, 'an unresolvable signature defers without a compiler lookup'
+	assert app.line_info_mode == .unknown, 'signature preflight runs no compiler probe'
+}
+
+fn test_prune_inlay_fn_cache_bounds_stale_entries() {
+	mut app := create_test_app()
+	defer {
+		cleanup_test_app(app)
+	}
+	mut store := app.inlay_fn_cache_store()
+	// One live entry plus a full cache of files the session no longer holds.
+	store.entries['file:///live.v'] = InlayFnEntry{
+		fingerprint: 1
+		fns:         {
+			'live_fn': 'int'
+		}
+	}
+	for i in 0 .. inlay_fn_cache_max_entries + 16 {
+		store.entries['file:///stale_${i}.v'] = InlayFnEntry{
+			fingerprint: i
+			fns:         {
+				'f': 'int'
+			}
+		}
+	}
+	app.open_files['file:///live.v'] = 'module main\nfn live_fn() int {\n\treturn 1\n}\n'
+	app.prune_inlay_fn_cache()
+	assert store.entries.len <= inlay_fn_cache_max_entries, 'the cache stays bounded'
+	assert 'file:///live.v' in store.entries, 'a live entry survives the prune'
+	assert 'file:///stale_0.v' !in store.entries, 'a dropped file leaves the cache'
+}
+
+fn test_drop_index_uri_evicts_inlay_fn_entry() {
+	mut app := create_test_app()
+	defer {
+		cleanup_test_app(app)
+	}
+	uri := 'file:///evicted.v'
+	other := 'file:///kept.v'
+	mut store := app.inlay_fn_cache_store()
+	store.entries[uri] = InlayFnEntry{
+		fingerprint: 3
+		fns:         {
+			'f': 'void'
+		}
+	}
+	store.entries[other] = InlayFnEntry{
+		fingerprint: 4
+		fns:         {
+			'g': 'void'
+		}
+	}
+	app.drop_index_uri(uri)
+	assert uri !in store.entries, 'a dropped file leaves the cache'
+	assert other in store.entries, 'an unrelated entry stays'
+}
+
+fn test_evict_inlay_fn_cache_under_drops_workspace_entries() {
+	mut app := create_test_app()
+	defer {
+		cleanup_test_app(app)
+	}
+	test_dir := os.join_path(app.temp_dir, 'evict_ws')
+	must_mkdir_all(test_dir)
+	gone_uri := path_to_uri(os.join_path(test_dir, 'gone.v'))
+	kept_uri := path_to_uri(os.join_path(app.temp_dir, 'kept.v'))
+	mut store := app.inlay_fn_cache_store()
+	store.entries[gone_uri] = InlayFnEntry{
+		fingerprint: 5
+		fns:         {
+			'f': 'void'
+		}
+	}
+	store.entries[kept_uri] = InlayFnEntry{
+		fingerprint: 6
+		fns:         {
+			'g': 'void'
+		}
+	}
+	app.drop_index_under(test_dir)
+	assert gone_uri !in store.entries, 'a removed workspace leaves the cache'
+	assert kept_uri in store.entries, 'a file outside the workspace stays'
+}
+
+fn loop_word_bounds(line string, word string, last bool) (int, int) {
+	idx := if last {
+		line.last_index(word) or { return -1, -1 }
+	} else {
+		line.index(word) or { return -1, -1 }
+	}
+	return idx, idx + word.len
+}
+
+fn test_is_loop_binding_occurrence_recognizes_loop_headers() {
+	lines := [
+		'for item in items {',
+		'for i, item in items {',
+		'for i := 0; i < 3; i++ {',
+		'\tprintln(item)',
+	]
+	s0, e0 := loop_word_bounds(lines[0], 'item', false)
+	assert is_loop_binding_occurrence(lines, 0, s0, e0), 'a `for item in` binding is recognized'
+	s1, e1 := loop_word_bounds(lines[1], 'item', false)
+	assert is_loop_binding_occurrence(lines, 1, s1, e1), 'a `for i, item in` binding is recognized'
+	s2, e2 := loop_word_bounds(lines[2], 'i', false)
+	assert is_loop_binding_occurrence(lines, 2, s2, e2), 'a `for i :=` binding is recognized'
+	s3, e3 := loop_word_bounds(lines[3], 'item', false)
+	assert !is_loop_binding_occurrence(lines, 3, s3, e3), 'a use in the body is not a binding'
+	one_line := ['for item in items { println(item) }']
+	su, eu := loop_word_bounds(one_line[0], 'item', true)
+	assert !is_loop_binding_occurrence(one_line, 0, su, eu), 'a use after `{` is not a binding'
+}
+
+fn test_is_loop_binding_occurrence_rejects_invalid_bounds() {
+	lines := ['for item in items {']
+	assert !is_loop_binding_occurrence(lines, -1, 4, 9), 'a negative line is rejected'
+	assert !is_loop_binding_occurrence([], 0, 4, 9), 'an out-of-range line is rejected'
+	assert !is_loop_binding_occurrence(lines, 0, -1, 9), 'a negative start is rejected'
+	assert !is_loop_binding_occurrence(lines, 0, 4, 100), 'an out-of-range end is rejected'
+	assert !is_loop_binding_occurrence(lines, 0, 4, 4), 'an empty span is rejected'
+	part_of_identifier := ['xfor item in items {']
+	s, e := loop_word_bounds(part_of_identifier[0], 'item', false)
+	assert !is_loop_binding_occurrence(part_of_identifier, 0, s, e), 'a `for` inside a name is not a keyword'
+	after_separator := ['if x { }; for item in items {']
+	ss, ee := loop_word_bounds(after_separator[0], 'item', false)
+	assert is_loop_binding_occurrence(after_separator, 0, ss, ee), 'a `for` after a separator is still a keyword'
 }

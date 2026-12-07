@@ -60,14 +60,17 @@ done
 exit 1
 "
 
-// A V1 compiler that answers definition questions but has no V3 checker.
-const fake_v1_definitions_only = r"#!/bin/sh
+// A compiler that answers definition questions but cannot check a program.
+const fake_checkless_definitions_only = r"#!/bin/sh
 for arg in $@; do
-	if [ $arg = -new-compiler ]; then
-		echo 'unknown option `-new-compiler`'
-		exit 1
+	if [ x$arg = x-vls-mode ]; then
+		compat=yes
 	fi
 done
+if [ x$compat != xyes ]; then
+	echo 'unknown option `-line-info`'
+	exit 1
+fi
 while [ $# -gt 0 ]; do
 	if [ $1 = -line-info ]; then
 		question=$2
@@ -90,7 +93,7 @@ exit 0
 // A V whose V3 has no query engine.
 const fake_v3_without_line_info = r"#!/bin/sh
 case ${V_DIAGNOSTICS_SERVER}x in 1x) exit 0 ;; esac
-echo 'unknown option `-vls-mode`'
+echo 'unknown option `-line-info`'
 exit 1
 "
 
@@ -505,8 +508,8 @@ fn test_v1_answers_what_v3_cannot_parse() {
 	}
 }
 
-fn test_a_v1_only_compiler_refuses_a_rename_it_cannot_validate() {
-	mut app, fake := fake_v3_app('v1_rename', fake_v1_definitions_only, 'VLS_V_COMMAND')!
+fn test_a_compiler_that_cannot_check_refuses_a_rename() {
+	mut app, fake := fake_v3_app('v1_rename', fake_checkless_definitions_only, 'VLS_V_COMMAND')!
 	defer {
 		stop_fake_v3_app(mut app, fake)
 	}
@@ -518,7 +521,7 @@ fn test_a_v1_only_compiler_refuses_a_rename_it_cannot_validate() {
 	os.rm(os.join_path(fake.project, 'other.v'))!
 	app.open_files[uri] = content
 	app.workspace_roots = [fake.project]
-	// The existing V1 definition path works after the V3 option is rejected.
+	// The definition path still works when the check option is rejected.
 	resolved := app.resolve_symbol_anchor_by(uri, 12, 9, false) or {
 		panic('the fake V1 compiler did not answer the definition')
 	}
@@ -551,7 +554,7 @@ fn test_a_rename_refuses_when_known_definitions_disappear_after_editing() {
 	defer {
 		stop_fake_v3_app(mut app, fake)
 	}
-	app.line_info_mode = .missing
+	app.line_info_unavailable = true
 	path := os.join_path(fake.project, 'main.v')
 	uri := path_to_uri(path)
 	app.open_files[uri] = os.read_file(path)!
@@ -595,7 +598,7 @@ fn test_failed_sibling_buffer_write_prevents_querying_stale_overlay_text() {
 }
 
 fn test_a_failed_compiler_check_is_not_a_successful_rename_validation() {
-	for output in ['', 'compiler timed out', 'unknown option `-new-compiler`'] {
+	for output in ['', 'compiler timed out', 'unknown option `-check`'] {
 		if _ := rename_check_output(1, output) {
 			assert false, 'a failed check must not validate a rename: ${output}'
 		}
@@ -677,8 +680,10 @@ fn test_v1_line_info_uses_the_warm_shared_server() {
 	assert app.v3_copies().len == 1
 	copy_root := app.v3_copies()[0].overlay.temp_root
 	assert fake.questions()[0] == '${os.join_path(copy_root, 'main.v')}:4:hv^2'
-	// The pool never changes how the session drives the compiler.
+	// The pool answers without probing a mode, but the completed request still
+	// enables async dispatch for later misses.
 	assert app.line_info_mode == .unknown
+	assert app.line_info_probe_done, 'a pooled answer completes the line-info probe'
 	// A second request reuses the server and the copy: nothing new starts.
 	app.run_v_line_info(.hover, uri, '4:hv^2')
 	assert fake.questions().len == 2
@@ -720,25 +725,6 @@ fn test_v1_line_info_falls_back_to_its_own_process() {
 	assert alone_questions.split_into_lines().len == 1
 }
 
-fn test_v1_line_info_in_compat_mode_keeps_its_own_process() {
-	mut app, fake := fake_v3_app('v1_compat', fake_v3_query_server, 'VLS_DIAGNOSTICS_SERVER')!
-	defer {
-		stop_fake_v3_app(mut app, fake)
-	}
-	app.v3_line_info_enabled = false
-	app.line_info_mode = .compat
-	os.setenv('VLS_V_COMMAND', fake_one_shot_v(fake.dir, 'alone')!, true)
-	path := os.join_path(fake.project, 'main.v')
-	uri := path_to_uri(path)
-	result := app.run_v_line_info(.hover, uri, '4:hv^2')
-	assert result is Hover
-	assert (result as Hover).contents.value.contains('fake')
-	// Compat keeps its one-shot path: the shared server is never asked, and
-	// the mode is untouched.
-	assert !os.exists(os.join_path(fake.server, 'questions.txt'))
-	assert app.line_info_mode == .compat
-}
-
 fn test_v1_line_info_without_a_server_keeps_its_own_process() {
 	mut app, fake := fake_v3_app('v1_no_server', fake_v3_one_shot, 'VLS_V_COMMAND')!
 	defer {
@@ -755,7 +741,7 @@ fn test_v1_line_info_without_a_server_keeps_its_own_process() {
 	assert app.v3_copies().len == 0
 }
 
-fn test_only_a_created_or_deleted_file_rebuilds_the_copy() {
+fn test_disk_changes_rebuild_the_copy() {
 	mut app, fake := fake_v3_app('watcher', fake_v3_query_server, 'VLS_DIAGNOSTICS_SERVER')!
 	defer {
 		stop_fake_v3_app(mut app, fake)
@@ -763,9 +749,11 @@ fn test_only_a_created_or_deleted_file_rebuilds_the_copy() {
 	path := os.join_path(fake.project, 'main.v')
 	app.v3_line_info(.hover, path_to_uri(path), path, '4:hv^2') or {}
 	assert app.v3_copies().len == 1
-	// A change shows through the copy.
+	// A content change rebuilds the copy as well: the server caches answers
+	// per program copy, so reusing a copy after a change would replay the
+	// old answer with a stale token.
 	app.v3_query_notice_disk_change(path, 2)
-	assert app.v3_copies().len == 1
+	assert app.v3_copies().len == 0
 	// A new file is not in it.
 	app.v3_query_notice_disk_change(os.join_path(fake.project, 'new.v'), 1)
 	assert app.v3_copies().len == 0
@@ -799,6 +787,49 @@ fn test_a_disk_create_refreshes_the_owned_directory_of_an_existing_program_copy(
 	app.v3_query_notice_disk_change(new_file, 1)
 	app.prepare_program_copy(mut pool, mut program, main_path, os.dir(main_path))!
 	assert os.read_file(os.join_path(copy_dir, 'new.v'))! == new_content
+}
+
+fn test_refresh_held_files_skips_busy_copies_and_scopes_by_path() {
+	// The request loop calls the watcher refresh inline, while a V3 query may
+	// hold the program copy's mutex through a compiler run. The refresh must
+	// neither mutate the copy under the query nor wait for it: a busy copy is
+	// skipped, as the query's own sync re-takes the same files. It must also
+	// touch only the program holding the changed path.
+	mut app, fake := fake_v3_app('refresh_lock', fake_v3_query_server, 'VLS_DIAGNOSTICS_SERVER')!
+	defer {
+		stop_fake_v3_app(mut app, fake)
+	}
+	helper_path := os.join_path(fake.project, 'helper', 'helper.v')
+	os.mkdir_all(os.dir(helper_path))!
+	os.write_file(helper_path, 'module helper\n\npub fn answer() int {\n\treturn 42\n}\n')!
+	main_path := os.join_path(fake.project, 'main.v')
+	main_uri := path_to_uri(main_path)
+	app.open_files[main_uri] = 'module main\n\nimport helper\n\nfn main() {\n\tp := helper.answer()\n\tprintln(p)\n}\n'
+	app.v3_line_info(.hover, main_uri, main_path, '6:hv^2') or {}
+	mut pool := app.v3_query_pool()
+	mut program := pool.program_copy(os.dir(main_path))
+	assert program.built, 'the copy was built by the query'
+	copy_of_helper := os.join_path(program.project.overlay.temp_root, 'helper', 'helper.v')
+	assert os.is_file(copy_of_helper), 'the helper is materialized in the copy'
+	// Replace the file by rename, as a checkout does: a hard link keeps the
+	// old inode, so the copy stays stale until the refresh re-takes it.
+	replacement := helper_path + '.new'
+	os.write_file(replacement, 'module helper\n\npub fn answer() string {\n\treturn "x"\n}\n')!
+	os.rename(replacement, helper_path)!
+	normalized_helper := normalize_overlay_path(helper_path)
+	program.mutex.lock()
+	// While the query holds the lock, the scoped refresh must return without
+	// waiting and leave the busy copy alone. The old blocking refresh would
+	// deadlock here on the same thread.
+	pool.refresh_held_files_in_copies_for_path(normalized_helper)
+	assert os.read_file(copy_of_helper)! != os.read_file(helper_path)!, 'busy copy is skipped'
+	program.mutex.unlock()
+	// An unrelated path must not touch this copy.
+	pool.refresh_held_files_in_copies_for_path(normalize_overlay_path('/tmp/vls_unrelated_path_for_test'))
+	assert os.read_file(copy_of_helper)! != os.read_file(helper_path)!, 'unrelated path leaves the copy alone'
+	// The matching path re-takes the changed file.
+	pool.refresh_held_files_in_copies_for_path(normalized_helper)
+	assert os.read_file(copy_of_helper)! == os.read_file(helper_path)!, 'the held file was re-taken'
 }
 
 fn test_a_test_file_is_asked_as_a_program_of_its_own() {
@@ -922,7 +953,7 @@ fn test_a_rename_asks_again_what_its_prepare_rename_could_not_tell() {
 		stop_fake_v3_app(mut app, fake)
 	}
 	// No V1 either: a question V3 leaves unanswered gets no answer.
-	app.line_info_mode = .missing
+	app.line_info_unavailable = true
 	path := os.join_path(fake.project, 'main.v')
 	uri := path_to_uri(path)
 	app.open_files[uri] = os.read_file(path)!
@@ -1516,6 +1547,52 @@ fn test_a_check_gets_the_partial_answer_of_the_server_first() {
 		return false
 	}, unsafe { nil }) or { panic('no answer') }
 	assert plain.output == result.output
+}
+
+const fake_server_with_malformed_partial = r"#!/bin/sh
+echo v-diagnostics-server: ready
+while read -r request rest; do
+	case $request in quit) exit 0 ;; esac
+	token=${rest%% *}
+	echo v-diagnostics-server: child 1 $token
+	echo 'main.v:3:5: error: found first'
+	printf '\nv-diagnostics-server: partial 0junk %s\n' $token
+	echo 'main.v:3:5: error: found first'
+	printf '\nv-diagnostics-server: end 1 %s\n' $token
+done
+"
+
+fn test_malformed_partial_exit_code_fails_without_callback() {
+	dir := os.join_path(os.vtmp_dir(), 'vls_malformed_partial_${os.getpid()}')
+	os.mkdir_all(dir)!
+	defer {
+		os.rmdir_all(dir) or {}
+	}
+	exe := os.join_path(dir, 'v')
+	os.write_file(exe, fake_server_with_malformed_partial)!
+	os.chmod(exe, 0o755)!
+	// A malformed partial marker must fail even when no partial callback is
+	// set; otherwise it would be silently skipped and the final answer trusted.
+	// Each check gets a fresh pool so the second one replays the malformed
+	// marker instead of reusing a server stopped by the first failure.
+	mut pool := new_diagnostics_server_pool()
+	defer {
+		pool.stop_all()
+	}
+	answer := pool.check(exe, ['-check', '.'], dir, fn () bool {
+		return false
+	}, unsafe { nil })
+	assert answer == none, 'malformed partial exit code was skipped without a callback'
+	pool.stop_all()
+	mut pool_cb := new_diagnostics_server_pool()
+	defer {
+		pool_cb.stop_all()
+	}
+	// With a callback it must fail the same way.
+	with_cb := pool_cb.check(exe, ['-check', '.'], dir, fn () bool {
+		return false
+	}, fn (answer os.Result) {})
+	assert with_cb == none, 'malformed partial exit code was accepted with a callback'
 }
 
 // hover_text_at is what a hover at `line` and `col` of `uri` shows.

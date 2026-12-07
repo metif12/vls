@@ -198,6 +198,7 @@ mut:
 	raw_string          bool
 	interpolations      []FastParseInterp
 	stack               []FastParseBracket
+	prev_trailer        int
 }
 
 // fast_scan_literal scans a string or rune literal from `start`, skipping its
@@ -281,6 +282,20 @@ fn fast_scan_code(line_text string, line_idx int, start int, path string, mut st
 			state.raw_string = c == `r`
 			col = fast_scan_literal(line_text, line_idx, col + 1, path, mut state, mut errors)
 			continue
+		}
+		// Lifetime annotations are type syntax, not string literals. Only the
+		// current line is scanned, so fall back to the previous line's
+		// trailing delimiter for a `'` opening a continuation line.
+		if c == `'` {
+			mut prev_nonspace := previous_nonspace_byte(line_text, col)
+			if prev_nonspace == 0 {
+				prev_nonspace = state.prev_trailer
+			}
+			_, life_end := lifetime_at(line_text, col, prev_nonspace)
+			if life_end > col {
+				col = life_end
+				continue
+			}
 		}
 		if c == `"` || c == `'` || c == 96 {
 			col = fast_scan_literal(line_text, line_idx, col, path, mut state, mut errors)
@@ -387,6 +402,10 @@ fn (app &App) fast_parse_errors(uri string, content string) []JsonError {
 	lines := content.split_into_lines()
 	for line_idx, line_text in lines {
 		fast_scan_code(line_text, line_idx, 0, real_path, mut state, mut errors)
+		trailer := line_trailer_byte(line_text)
+		if trailer >= 0 {
+			state.prev_trailer = trailer
+		}
 	}
 	last := fast_last_non_empty(lines)
 	if last < 0 {
@@ -449,10 +468,9 @@ fn (app &App) fast_parse_errors(uri string, content string) []JsonError {
 	return errors
 }
 
-// run_fast_diagnostics_job answers a fast job: import and parse errors from
-// the edited buffer only, no compiler, no temp copy. An empty fast answer
-// publishes nothing: the slow check publishes the file's full state, which
-// also clears a fast error it does not repeat.
+// run_fast_diagnostics_job answers a fast job: import, parse and simple type
+// errors from the edited buffer. A clean result can clear a previous fast publish
+// without waiting for the compiler to publish the file's full state.
 fn run_fast_diagnostics_job(mut scheduler DiagnosticsScheduler, job DiagnosticsJob) {
 	if !scheduler.is_job_current(job) {
 		return
@@ -473,13 +491,17 @@ fn run_fast_diagnostics_job(mut scheduler DiagnosticsScheduler, job DiagnosticsJ
 	mut errors := worker.fast_check_errors(job.uri, job.content)
 	errors << worker.fast_parse_errors(job.uri, job.content)
 	if errors.len == 0 {
-		return
+		errors << worker.fast_type_errors(job.uri, job.content, mut scheduler)
 	}
 	notification := worker.diagnostics_notification_for(job.uri, job.content, errors)
-	scheduler.publish_if_current(mut worker, job, notification)
-	if os.getenv('VLS_PERF_LOG') != '' {
+	if scheduler.publish_if_current(mut worker, job, notification) && os.getenv('VLS_PERF_LOG') != '' {
 		fast_elapsed_ms := time.now().unix_milli() - started_ms
 		worker.send_log_message('diagnostics uri=${job.uri} kind=fast elapsed_ms=${fast_elapsed_ms}',
 			4)
+	}
+	// Load builtin once after handling the first clean file so a later edit
+	// introducing an unresolved name can reuse it from the diagnostics worker.
+	if errors.len == 0 && scheduler.fast_type_builtin.read_at == 0 {
+		scheduler.fast_type_builtin_names() or {}
 	}
 }

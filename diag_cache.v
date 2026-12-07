@@ -44,6 +44,25 @@ struct FileListEntry {
 	valid    bool
 }
 
+// DiskFingerprintMemo is a root's disk fingerprint with the index generation
+// and the time it was taken. Any mutation the session knows about (edits,
+// saves, watcher events) bumps the generation, so a memo from the same
+// generation is current. Only an external edit no watcher reports can slip
+// through, and only for disk_fingerprint_ttl_ms, inside the index's own
+// refresh interval for unwatched files.
+struct DiskFingerprintMemo {
+mut:
+	fp         string
+	at_ms      i64
+	generation u64
+}
+
+// disk_fingerprint_ttl_ms bounds how long a disk fingerprint is trusted
+// without a generation change. It matches project_files_ttl_ms: a create or a
+// delete the watchers report bumps the generation at once, so the TTL only
+// covers silent external edits.
+const disk_fingerprint_ttl_ms = i64(2000)
+
 // compiler_fingerprint identifies the compiler a check ran with: its path,
 // size and modification time. A compiler upgrade changes the binary, so
 // cached diagnostics never survive one.
@@ -57,6 +76,18 @@ fn compiler_fingerprint() string {
 // file appearing or disappearing under a watched directory invalidates.
 fn (mut app App) forget_project_files() {
 	app.file_list_cache.clear()
+}
+
+// forget_project_files_in drops only the cached listings of projects that
+// contain `path`. A create/delete under one root cannot change another root's
+// listing, and re-walking every project on each watcher event was expensive in
+// multi-root workspaces.
+fn (mut app App) forget_project_files_in(path string) {
+	for root in app.file_list_cache.keys() {
+		if path_is_within(path, root) {
+			app.file_list_cache.delete(root)
+		}
+	}
 }
 
 // cached_project_files returns the project's `.v` files, walking at most once
@@ -167,6 +198,18 @@ fn diag_code_sketch(content string) string {
 			i += 2
 			continue
 		}
+		// A lifetime's apostrophe is not a string quote; treating it as one
+		// would hide a trailing comment from the fingerprint sketch.
+		if c == `'` {
+			_, life_end := lifetime_at(content, i, previous_nonspace_byte(content, i))
+			if life_end > i {
+				for k in i .. life_end {
+					out << content[k]
+				}
+				i = life_end
+				continue
+			}
+		}
 		if c == `"` || c == `'` || c == 96 {
 			quote = c
 			raw_string = c == 96
@@ -182,7 +225,7 @@ fn diag_code_sketch(content string) string {
 
 // diag_content_hash is what the fingerprint hashes, so a file's identity to
 // the cache is its code rather than its bytes.
-fn diag_content_hash(content string) u32 {
+fn diag_content_hash(content string) int {
 	return diag_code_sketch(content).hash()
 }
 

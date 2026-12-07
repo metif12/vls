@@ -5,13 +5,94 @@ module main
 import json2
 import net
 import os
+import strconv
 import sync
 import time
 import io
 
 const vls_version = '0.0.3'
 
+// cli_int parses a numeric CLI argument strictly. V's .int() accepts a leading
+// number followed by junk, which would silently turn "12x" into a line number.
+fn cli_int(arg string) int {
+	return strconv.atoi(arg) or { 0 }
+}
+
+// cli_app builds a minimal App for single-file CLI commands. It reuses the
+// OS temp directory directly so no per-invocation directory is left behind.
+fn cli_app(content string, temp_name string) &App {
+	_ = temp_name
+	mut app := &App{
+		text:                  content
+		open_files:            map[string]string{}
+		temp_dir:              os.temp_dir()
+		diagnostics_scheduler: new_diagnostics_scheduler()
+		index_refresh:         new_index_refresh_scheduler()
+		v3_line_info_enabled:  true
+		suppress_lsp_output:   true
+	}
+	return app
+}
+
+fn json_response_result(result ResponseResult) string {
+	content := strip_response_sum_type_tags(json2.encode(result, escape_unicode: true))
+	if result is string && (result as string) == 'null' {
+		return 'null'
+	}
+	return content
+}
+
+// cancel_session_work signals diagnostics first, then joins the line-info
+// workers. A line-info query waits on the ProgramCopy mutex that a diagnostics
+// check holds across its compiler run, and polls its own cancel flag only after
+// acquiring that mutex; the check in turn stops only when its scheduler job goes
+// stale. Setting the flag first therefore cannot release the query, and the
+// join waits out the compiler timeout. Every teardown uses this one order.
+fn (mut app App) cancel_session_work() {
+	app.cancel_all_scheduled_diagnostics()
+	app.stop_vdocindex_sync()
+	app.cancel_and_join_line_info_workers()
+}
+
+fn (mut app App) stop_standalone_session() {
+	app.cancel_session_work()
+	app.stop_run_commands()
+	app.stop_diagnostics_servers()
+	app.stop_v3_queries()
+	app.stop_index_refresh()
+}
+
+fn (mut app App) completion_result_at(uri string, position Position) CompletionList {
+	params := json2.encode(TextDocumentPositionParams{
+		text_document: TextDocumentIdentifier{
+			uri: uri
+		}
+		position:      position
+	})
+	response := app.operation_at_pos(.completion, Request{
+		id:     1
+		method: 'textDocument/completion'
+		params: params
+	})
+	if response.result is CompletionList {
+		return response.result as CompletionList
+	}
+	return CompletionList{}
+}
+
+fn mcp_install_config() string {
+	return json2.encode({
+		'mcpServers': json2.Any({
+			'vls': json2.Any({
+				'command': json2.Any('vls')
+				'args':    json2.Any([json2.Any('--mcp')])
+			})
+		})
+	})
+}
+
 // App represents the context of the server during its lifetime.
+@[heap]
 pub struct App {
 	cur_mod string = 'main'
 	exit    bool   = os.args.contains('exit')
@@ -24,40 +105,57 @@ mut:
 	removed_workspace_roots                     []string          // Roots explicitly removed by the client
 	capture_output                              bool              // Test hook: capture outbound transport messages instead of writing
 	captured_output                             []string          // Test hook buffer for outbound transport messages
-	supports_dynamic_watched_files_registration bool              // Client supports dynamic workspace watcher registration
-	supports_work_done_progress                 bool              // Client supports window/workDoneProgress + $/progress
-	sent_watched_files_registration             bool              // client/registerCapability watcher registration was sent
-	watched_files_registration_id               string            // Raw id of the watcher registration request, to match its response
-	watched_files_active                        bool              // True once the client acknowledged watcher registration (not rejected)
+	suppress_lsp_output                         bool
+	supports_dynamic_watched_files_registration bool   // Client supports dynamic workspace watcher registration
+	supports_work_done_progress                 bool   // Client supports window/workDoneProgress + $/progress
+	sent_watched_files_registration             bool   // client/registerCapability watcher registration was sent
+	watched_files_registration_id               string // Raw id of the watcher registration request, to match its response
+	watched_files_active                        bool   // True once the client acknowledged watcher registration (not rejected)
 	inlay_hints_enabled                         bool = true // toggled via workspace/didChangeConfiguration
 	diagnostics_enabled                         bool = true // toggled via workspace/didChangeConfiguration
 	diag_cache                                  map[string]DiagCacheEntry // Per-URI cached diagnostics
 	config_store                                &VlsConfigStore = &VlsConfigStore{} // Per-App config (P1: config leak between TCP clients)
-	diag_disk_roots                             map[string]bool          // Program roots whose disk cache merged this session
-	file_list_cache                             map[string]FileListEntry // Per-project .v listings, so a fingerprint does not re-walk the tree
-	content_memo                                map[string]ContentMemo   // Per-file content hash with the size, inode and mtime it was read at
-	open_files_generation                       int                      // Incremented on every workspace file mutation
-	project_generations                         map[string]int           // Per-project-dir revision, for scoped cache invalidation
-	cancelled_requests                          map[int]bool             // Request ids cancelled via $/cancelRequest
-	cancelled_raw_ids                           map[string]bool          // String/raw request ids cancelled via $/cancelRequest
-	current_request_raw_id                      string                   // Raw JSON id of the request being processed (echoed verbatim)
+	diag_disk_roots                             map[string]bool                // Program roots whose disk cache merged this session
+	file_list_cache                             map[string]FileListEntry       // Per-project .v listings, so a fingerprint does not re-walk the tree
+	content_memo                                map[string]ContentMemo         // Per-file content hash with the size, inode and mtime it was read at
+	disk_fingerprint_memo                       map[string]DiskFingerprintMemo // Per-root disk fingerprint for inlay-hint stamps
+	open_files_generation                       int             // Incremented on every workspace file mutation
+	project_generations                         map[string]int  // Per-project-dir revision, for scoped cache invalidation
+	cancelled_requests                          map[int]bool    // Request ids cancelled via $/cancelRequest
+	cancelled_raw_ids                           map[string]bool // String/raw request ids cancelled via $/cancelRequest
+	current_request_raw_id                      string          // Raw JSON id of the request being processed (echoed verbatim)
 	position_encoding                           PositionEncoding = .utf16 // Negotiated LSP position encoding (default UTF-16)
+	v_compiler_exe                              string // Memoized compiler path; the env and PATH it derives from are session-stable
+	v_compiler_exe_cached                       bool
+	v_dir                                       string // Memoized V home directory (holds vlib)
+	v_dir_cached                                bool
+	ownership_support_probed                    bool                         // Whether the `-ownership` probe has run this session
+	ownership_supported                         bool                         // Whether the compiler accepts `-ownership`
 	symbol_index                                map[string]IndexEntry        // Persistent per-URI symbol index (see index.v)
+	active_source_files                         map[string]ActiveSourceFiles // Saved build-file selection per directory
 	indexed_dirs                                map[string]bool              // Project dirs already walked into the index
 	indexed_dir_walk_ms                         map[string]i64               // Last walk time per dir, for watcher-less refresh
 	ref_occurrences                             map[string]OccEntry          // Per-URI identifier occurrences for references (see index.v)
 	index_skipped_uris                          map[string]bool              // Disk files omitted from the bounded index
 	index_incomplete_scopes                     map[string]bool              // Index walks that could not finish
-	index_walk_budget                           int                          // Test seam: file ceiling for one project walk, 0 = index_max_files
-	index_walk_byte_budget                      u64                          // Test seam: total disk bytes indexed per walk, 0 = platform budget
+	index_walk_budget                           int // Test seam: file ceiling for one project walk, 0 = index_max_files
+	index_walk_byte_budget                      u64 // Test seam: total disk bytes indexed per walk, 0 = platform budget
 	vlib_fn_cache                               map[string]map[string]string // Per-vlib-module fn→return-type index (immutable during a session)
+	vlib_doc_cache                              map[string]map[string]string // Per-vlib-dir symbol→doc index, built once per directory
+	vlib_doc_warm_result                        ?chan VlibDocMap             // Builtin doc index prepared during initialize
+	vlib_doc_warm_dir                           string                       // Directory the warm result belongs to
 	expression_type_depth                       int                         // Nesting of expression_type, which a binding's declaration re-enters
 	line_info_mode                              LineInfoMode                // How the configured `v` reaches the `-line-info` checker (see interop.v)
+	line_info_probe_done                        bool                        // A line-info request completed, so later misses may run async
+	line_info_unavailable                       bool                        // The configured compiler definitively refused a one-shot editor query
 	inlay_hint_cache                            map[string]CachedInlayHints // Per-URI compiler inlay hints, see compiler_inlay_hints
-	tcp_conn                                    ?&net.TcpConn               // Non-nil when serving a TCP client
-	is_shutdown                                 bool                        // True after shutdown request was acknowledged
-	exit_was_requested                          bool                        // True when the exit notification was received
-	received_initialize                         bool                        // True after initialize request was processed
+	inlay_fn_cache                              ?&InlayFnCache              // Per-file fn→return-type cache for inlay hints (see handlers.v)
+	open_uris_cache                             map[string]string           // open_files_generation-scoped normalized path → uri map
+	open_uris_cache_gen                         int = -1 // open_files_generation at which open_uris_cache was built
+	tcp_conn                                    ?&net.TcpConn // Non-nil when serving a TCP client
+	is_shutdown                                 bool          // True after shutdown request was acknowledged
+	exit_was_requested                          bool          // True when the exit notification was received
+	received_initialize                         bool          // True after initialize request was processed
 	next_request_id                             int = 1 // Counter for server-initiated request ids
 	diagnostics_scheduler                       ?&DiagnosticsScheduler  // Production-only async diagnostics
 	index_refresh                               ?&IndexRefreshScheduler // Production-only background index refresh (see index.v)
@@ -72,31 +170,105 @@ mut:
 	program_dir_checked                         string                 // The program the last check covered, when it covered one
 	diagnostics_cancelled                       fn () bool                         = unsafe { nil } // Whether a newer check made the running one useless
 	diagnostics_partial                         fn (uri string, found CheckErrors) = unsafe { nil } // Publishes the errors a check found before its end (see DiagnosticsServer.ask)
-	run_command_manager                         ?&RunCommandManager // Async code-lens process lifecycle
-	execute_commands_synchronously              bool                // Test hook for deterministic command assertions
-	write_mutex                                 &sync.Mutex = sync.new_mutex() // Serializes worker and request-loop writes
+	run_command_manager                         ?&RunCommandManager    // Async code-lens process lifecycle
+	overlay_cache_store                         ?&OverlayCacheStore    // Shared compilation overlay cache (see interop.v)
+	line_info_cancel                            ?&CancelFlag           // Set while a line-info compiler run may be cancelled
+	line_info_cancels                           map[string]&CancelFlag // In-flight line-info cancels by raw id (loop thread only)
+	// The async line-info workers (see interop.v). The session cancels and
+	// joins them before it stops the compiler pools and drops the overlays
+	// they compile against and answer through.
+	line_info_workers              &sync.WaitGroup = sync.new_waitgroup()
+	execute_commands_synchronously bool // Test hook for deterministic command assertions
+	write_mutex                    &sync.Mutex = sync.new_mutex() // Serializes worker and request-loop writes
 	// What the compiler's answer cost, per document and method: below the budget
 	// in answer_budget.v the answer is waited for instead of answered twice.
-	compiler_answer_ms map[string]i64
-	// Serializes reads/writes of compiler_answer_ms, which run_answer_followup
-	// touches from a worker thread while the request loop reads it (P1).
-	compiler_answer_ms_mutex &sync.Mutex = sync.new_mutex()
-	// The threads that measure a compiler answer after the index has answered
-	// (see answer_budget.v).
-	answer_followups         &sync.WaitGroup = sync.new_waitgroup()
-	importable_modules_cache map[string]ImportableModulesCache // Modules a file can import, per project root (see module_imports.v)
-	vlib_modules_cache       map[string][]ImportableModule     // The modules of vlib, per vlib folder
-	module_imports_cache     map[string]ModuleImports          // The modules each module imports (see module_imports.v)
-	builtin_calls_cache      map[string]map[string]Detail      // V's builtin functions as completion items, per vlib/builtin folder
+	compiler_answer_ms                  map[string]i64
+	completion_imports_scan             ?CompletionImportsScan
+	completion_imports_cache            map[string]ImportableModulesCache
+	completion_imports_generation       u64
+	importable_modules_cache            map[string]ImportableModulesCache // Modules a file can import, per project root (see module_imports.v)
+	vlib_modules_cache                  map[string]ImportableModulesCache // The modules of vlib, per vlib folder
+	module_imports_cache                map[string]ModuleImports          // The modules each module imports (see module_imports.v)
+	builtin_calls_cache                 map[string]map[string]Detail      // V's builtin functions as completion items, per vlib/builtin folder
+	index_generation                    u64 // bumps when any indexed file changes
+	module_completions_cache            map[string]ModuleCompletionsCache // merged per-directory module completions
+	definition_cache                    map[string]DefinitionCache        // symbol -> declarations, per scope
+	format_cache                        map[string]FormatCacheEntry       // formatter answer by source and compiler
+	fuzzy_symbols_cache                 FuzzySymbolsCache                 // prepared fuzzy keys per index generation
+	fuzzy_uri_cache                     map[string]FuzzyUriSymbols        // per-file prepared keys by content fingerprint
+	semantic_token_snapshots            map[string]SemanticTokenSnapshot
+	semantic_token_sequence             u64
+	presentation_options                PresentationOptions
+	supports_workspace_configuration    bool
+	configuration_request_id            string
+	configuration_dirty                 bool
+	did_request_workspace_configuration bool
+	vdoc_index                          &VDocIndexCache = &VDocIndexCache{}
+}
+
+// FuzzyUriSymbols are one indexed file's prepared search keys, reused while
+// its content fingerprint is unchanged.
+struct FuzzyUriSymbols {
+	fingerprint int
+	candidates  []WorkspaceSymbolCandidate
+	all         []WorkspaceSymbol
+}
+
+// WorkspaceSymbolCandidate is one declaration prepared for fuzzy search.
+struct WorkspaceSymbolCandidate {
+	name       string
+	normalized string
+	trigrams   []string
+	uri        string
+	kind       int
+	sel        LSPRange
+}
+
+// FuzzySymbolsCache holds prepared search keys computed from the index once.
+struct FuzzySymbolsCache {
+	generation  u64
+	candidates  []WorkspaceSymbolCandidate
+	all_symbols []WorkspaceSymbol
+}
+
+// FormatCacheEntry is a formatter answer for one source/compiler pair.
+struct FormatCacheEntry {
+	compiler  string
+	input     string
+	formatted string
+}
+
+// DefinitionCandidate is one declaration a definition lookup may select.
+struct DefinitionCandidate {
+	uri string
+	sym DocumentSymbol
+}
+
+// DefinitionCache is a per-scope symbol lookup, rebuilt when the index changes.
+struct DefinitionCache {
+	generation u64
+	by_symbol  map[string][]DefinitionCandidate
+}
+
+// ModuleCompletionsCache is one directory's merged completion list, valid
+// while the index generation that built it has not changed.
+struct ModuleCompletionsCache {
+	generation u64
+	result     IndexedModuleCompletionResult
 }
 
 struct JsonError {
-	path    string
-	message string
-	line_nr int
-	col     int
-	len     int
-	level   string // 'error', 'warning', 'notice', or '' — populated by the V compiler
+	path            string
+	message         string
+	line_nr         int
+	col             int
+	len             int
+	level           string // 'error', 'warning', 'notice', or '' — populated by the V compiler
+	error_code      string // stable agent diagnostic code, when available
+	doc_url         string // documentation link, when available
+	context_snippet string
+	explanation     string
+	suggested_fix   string
 }
 
 struct JsonVarAC {
@@ -117,6 +289,30 @@ struct DiagCacheEntry {
 // find_v_dir resolves the V home directory, meaning the directory that holds `vlib`.
 fn find_v_dir() string {
 	return find_v_dir_from_exe(resolve_v_compiler_exe())
+}
+
+// v_compiler_exe returns the session's compiler path, resolved once. The
+// environment and PATH it derives from do not change mid-session, while the
+// uncached form searches PATH and stats wrappers on every call.
+fn (mut app App) v_compiler_exe() string {
+	if app.v_compiler_exe_cached {
+		return app.v_compiler_exe
+	}
+	app.v_compiler_exe = resolve_v_compiler_exe()
+	app.v_compiler_exe_cached = true
+	return app.v_compiler_exe
+}
+
+// v_dir returns the session's V home directory, resolved once. Request paths
+// call it dozens of times per completion and hover; the uncached form walks
+// up from the compiler executable on every call.
+fn (mut app App) v_dir() string {
+	if app.v_dir_cached {
+		return app.v_dir
+	}
+	app.v_dir = find_v_dir_from_exe(app.v_compiler_exe())
+	app.v_dir_cached = true
+	return app.v_dir
 }
 
 // find_v_dir_from_exe locates the directory holding `vlib` for a given compiler
@@ -284,6 +480,9 @@ fn main() {
 		println('VLS ${vls_version}')
 		return
 	}
+	if code := run_maintenance_command(os.args) {
+		exit(code)
+	}
 
 	log('VLS started. Reading from stdin...')
 
@@ -317,6 +516,195 @@ fn main() {
 		run_tcp_server(host, port, allow_remote)
 		return
 	}
+	// MCP mode uses newline-delimited JSON-RPC over stdio.
+	if os.args.contains('--mcp') {
+		run_mcp_mode()
+		return
+	}
+	if os.args.len >= 2 && os.args[1] == 'mcp' && os.args.len >= 3 && os.args[2] == 'install' {
+		println(mcp_install_config())
+		return
+	}
+	// `vls check <file>` runs a single-file compile check and prints JSON diagnostics.
+	if os.args.len >= 3 && os.args[1] == 'check' {
+		path := os.real_path(os.args[2])
+		content := os.read_file(path) or {
+			eprintln('cannot read ${path}: ${err}')
+			exit(1)
+			return
+		}
+		mut app := cli_app(content, 'vls_check_${os.getpid()}')
+		defer {
+			app.stop_standalone_session()
+		}
+		uri := path_to_uri(path)
+		app.open_files[uri] = content
+		notification := app.build_diagnostics_notification(uri, content)
+		println(json2.encode(notification))
+		return
+	}
+	if os.args.len >= 5 && os.args[1] == 'hover' {
+		path := os.real_path(os.args[2])
+		line := cli_int(os.args[3])
+		col := cli_int(os.args[4])
+		content := os.read_file(path) or {
+			eprintln('cannot read ${path}: ${err}')
+			exit(1)
+			return
+		}
+		mut app := cli_app(content, 'vls_hover_${os.getpid()}')
+		defer {
+			app.stop_standalone_session()
+		}
+		uri := path_to_uri(path)
+		app.open_files[uri] = content
+		hover := app.hover_at(uri, Position{ line: line, char: col })
+		if h := hover {
+			println(json2.encode(h))
+		} else {
+			println('null')
+		}
+		return
+	}
+	if os.args.len >= 5 && os.args[1] == 'definition' {
+		path := os.real_path(os.args[2])
+		line := cli_int(os.args[3])
+		col := cli_int(os.args[4])
+		content := os.read_file(path) or {
+			eprintln('cannot read ${path}: ${err}')
+			exit(1)
+			return
+		}
+		mut app := cli_app(content, 'vls_def_${os.getpid()}')
+		defer {
+			app.stop_standalone_session()
+		}
+		uri := path_to_uri(path)
+		app.open_files[uri] = content
+		app.reindex_uri(uri)
+		if loc := app.resolve_indexed_definition(uri, Position{ line: line, char: col }) {
+			println(json2.encode(loc))
+		} else {
+			println('null')
+		}
+		return
+	}
+	if os.args.len >= 5 && os.args[1] == 'references' {
+		path := os.real_path(os.args[2])
+		line := cli_int(os.args[3])
+		col := cli_int(os.args[4])
+		content := os.read_file(path) or {
+			eprintln('cannot read ${path}: ${err}')
+			exit(1)
+			return
+		}
+		mut app := cli_app(content, 'vls_refs_${os.getpid()}')
+		defer {
+			app.stop_standalone_session()
+		}
+		uri := path_to_uri(path)
+		app.open_files[uri] = content
+		params := json2.encode(ReferenceParams{
+			text_document: TextDocumentIdentifier{
+				uri: uri
+			}
+			position:      Position{
+				line: line
+				char: col
+			}
+			context:       ReferenceContext{}
+		})
+		resp := app.find_references(Request{
+			id:     1
+			method: 'textDocument/references'
+			params: params
+		})
+		println(json_response_result(resp.result))
+		return
+	}
+	if os.args.len >= 3 && os.args[1] == 'symbols' {
+		path := os.real_path(os.args[2])
+		content := os.read_file(path) or {
+			eprintln('cannot read ${path}: ${err}')
+			exit(1)
+			return
+		}
+		mut app := cli_app(content, 'vls_symbols_${os.getpid()}')
+		defer {
+			app.stop_standalone_session()
+		}
+		uri := path_to_uri(path)
+		app.open_files[uri] = content
+		app.reindex_uri(uri)
+		if entry := app.symbol_index[uri] {
+			println(json2.encode(entry.doc_symbols))
+		} else {
+			println('[]')
+		}
+		return
+	}
+	if os.args.len >= 5 && os.args[1] == 'completion' {
+		path := os.real_path(os.args[2])
+		line := cli_int(os.args[3])
+		col := cli_int(os.args[4])
+		content := os.read_file(path) or {
+			eprintln('cannot read ${path}: ${err}')
+			exit(1)
+			return
+		}
+		mut app := cli_app(content, 'vls_completion_${os.getpid()}')
+		defer {
+			app.stop_standalone_session()
+		}
+		uri := path_to_uri(path)
+		app.open_files[uri] = content
+		app.reindex_uri(uri)
+		result := app.completion_result_at(uri, Position{
+			line: line
+			char: col
+		})
+		println(json2.encode(result.items))
+		return
+	}
+	if os.args.len >= 6 && os.args[1] == 'rename' {
+		path := os.real_path(os.args[2])
+		line := cli_int(os.args[3])
+		col := cli_int(os.args[4])
+		new_name := os.args[5]
+		content := os.read_file(path) or {
+			eprintln('cannot read ${path}: ${err}')
+			exit(1)
+			return
+		}
+		mut app := cli_app(content, 'vls_rename_${os.getpid()}')
+		defer {
+			app.stop_standalone_session()
+		}
+		uri := path_to_uri(path)
+		app.open_files[uri] = content
+		params := json2.encode(RenameParams{
+			text_document: TextDocumentIdentifier{
+				uri: uri
+			}
+			position:      Position{
+				line: line
+				char: col
+			}
+			new_name:      new_name
+		})
+		resp := app.rename_request(Request{
+			id:     1
+			method: 'textDocument/rename'
+			params: params
+		}) or {
+			app.stop_standalone_session()
+			eprintln('rename failed: ${err.msg()}')
+			exit(1)
+			return
+		}
+		println(json_response_result(resp.result))
+		return
+	}
 
 	// Stdio mode (default).
 	temp_dir := os.join_path(os.temp_dir(), 'vls_${os.getpid()}')
@@ -329,9 +717,18 @@ fn main() {
 		open_files:            map[string]string{}
 		temp_dir:              temp_dir
 		diagnostics_scheduler: new_diagnostics_scheduler()
+		overlay_cache_store:   new_overlay_cache_store()
+		line_info_cancels:     map[string]&CancelFlag{}
 		index_refresh:         new_index_refresh_scheduler()
 		v3_line_info_enabled:  true
 	}
+	// Begin indexing vlib documentation while the client sends initialize:
+	// the first hover then answers from the prepared map, not a full walk.
+	app.start_vlib_doc_warm()
+	// Build the vfmt tool in the compiler's tool cache on a worker. The first
+	// Format Document otherwise pays a one-time tool build (~2.8 s here); a
+	// real request reuses the cache entry this prepares.
+	spawn warm_vfmt_tool()
 	// os.File.read uses C fread, which waits for the entire buffer on an open
 	// pipe. LSP clients keep stdin open, so use the raw descriptor-backed pipe
 	// reader to consume each request as soon as it arrives.
@@ -406,12 +803,20 @@ fn handle_tcp_client(mut conn net.TcpConn) {
 		text:                  ''
 		open_files:            map[string]string{}
 		temp_dir:              temp_dir
+		tcp_conn:              &conn
 		diagnostics_scheduler: new_diagnostics_scheduler()
+		overlay_cache_store:   new_overlay_cache_store()
+		line_info_cancels:     map[string]&CancelFlag{}
 		index_refresh:         new_index_refresh_scheduler()
 		v3_line_info_enabled:  true
 	}
 	mut reader := io.new_buffered_reader(reader: conn, cap: transport_buffer_cap)
 	app.handle_requests(mut reader)
+	// The request loop already joined the async line-info workers before it
+	// returned, but joining here as well keeps the TCP teardown explicit: if
+	// the client disconnects mid-compile, no worker may outlive the session
+	// and write through the snapshot's `tcp_conn` pointer after it closes.
+	app.cancel_and_join_line_info_workers()
 	log('TCP client disconnected')
 	os.rmdir_all(temp_dir) or {
 		$if debug {
@@ -427,6 +832,9 @@ fn (mut app App) write_data(data string) {
 	app.write_mutex.lock()
 	defer {
 		app.write_mutex.unlock()
+	}
+	if app.suppress_lsp_output {
+		return
 	}
 	if app.capture_output {
 		app.captured_output << data
@@ -444,7 +852,11 @@ fn (mut app App) write_data(data string) {
 fn (mut app App) send_framed(content string) {
 	header := 'Content-Length: ${content.len}\r\n\r\n'
 	full_message := '${header}${content}'
-	log('SEND: ${full_message}')
+	// Building the log string copies the entire response body; skip it when
+	// logging is off (the default) so a large response is copied only once.
+	if logging_is_enabled() {
+		log('SEND: ${full_message}')
+	}
 	app.write_data(full_message)
 }
 
@@ -466,8 +878,13 @@ struct IncomingMessage {
 	eof     bool
 	failure string
 	// is_request is set for a message with an id, and method is its method.
+	// raw_id, the has_id flag and the decoded body are computed on the reader
+	// thread so the request loop can reuse those results instead of repeating
+	// those three operations on every payload.
 	is_request bool
 	method     Method
+	raw_id     string
+	body       ?RequestBody
 }
 
 // IncomingReader borrows the session reader until its reading thread joins.
@@ -495,12 +912,11 @@ fn read_incoming_messages[T](mut reader T, incoming chan IncomingMessage) {
 		mut message := IncomingMessage{
 			content:    content
 			is_request: request_content_has_id(content)
+			raw_id:     extract_raw_id(content) or { '' }
 		}
 		if body := json2.decode[RequestBody](content) {
-			message = IncomingMessage{
-				...message
-				method: Method.from_string(body.method)
-			}
+			message.body = body
+			message.method = Method.from_string(body.method)
 		}
 		incoming <- message or { return }
 		// Exit ends the stream even if a TCP peer keeps its socket open. Do not
@@ -709,7 +1125,7 @@ fn parse_content_length_header(s string) !int {
 		return error('empty Content-Length')
 	}
 	for ch in t {
-		if ch < `0` || ch > `9` {
+		if !ch.is_digit() {
 			return error('non-numeric Content-Length')
 		}
 	}
@@ -717,7 +1133,7 @@ fn parse_content_length_header(s string) !int {
 	if t.len > 18 {
 		return error('Content-Length too large')
 	}
-	n := t.i64()
+	n := strconv.parse_int(t, 10, 64) or { return error('invalid Content-Length') }
 	if n < 0 || n > max_content_length {
 		return error('Content-Length out of range')
 	}
@@ -738,12 +1154,17 @@ fn (mut app App) handle_requests[T](mut reader T) {
 	defer {
 		incoming.close()
 		reading.wait()
-		app.cancel_all_scheduled_diagnostics()
+		// An async line-info worker compiles against a cached overlay and
+		// answers through this session's transport, so both outlive the
+		// request that scheduled them and are joined before the session
+		// stops them. Diagnostics is signalled first so a check holding the
+		// shared program lock releases it before the join (see
+		// cancel_session_work).
+		app.cancel_session_work()
 		app.stop_run_commands()
 		// A deferred answer asks through the pooled compilers and writes on the
 		// transport, so both outlive the request that scheduled it and are joined
 		// before the session stops them.
-		app.wait_answer_followups()
 		// However the session ends, its compilers end, and the files they
 		// checked go: no other session uses them.
 		app.stop_diagnostics_servers()
@@ -751,6 +1172,9 @@ fn (mut app App) handle_requests[T](mut reader T) {
 		// A background refresh must not still be walking the workspace after
 		// the session it was indexing for is gone.
 		app.stop_index_refresh()
+		// Session overlays are temp dirs no later session uses; drop them only
+		// after the workers and compiler pools above have stopped.
+		app.drop_all_overlays()
 	}
 	mut pending := []IncomingMessage{}
 	for {
@@ -797,11 +1221,52 @@ fn (mut app App) handle_requests[T](mut reader T) {
 		if content.len == 0 {
 			continue
 		}
-		log('\n\nRECV: ${content}')
-		has_id := request_content_has_id(content)
+		// Interpolating the body copies the whole payload; do it only when
+		// somebody actually reads the log.
+		if logging_is_enabled() {
+			log('\n\nRECV: ${content}')
+		}
+		// The reader thread already scanned the id and decoded the body; doing
+		// either again here duplicated the cost of every full-text payload.
+		has_id := message.is_request
 		// Preserve the exact id (numeric or string) so responses echo it
 		// verbatim; string ids would otherwise collapse to 0 (P0-02).
-		app.current_request_raw_id = extract_raw_id(content) or { '' }
+		app.current_request_raw_id = message.raw_id
+		// Decode the body WITHOUT the id field first: json2 aborts the whole
+		// decode on a string value in an int field, which would otherwise make
+		// every string-id request undecodable. The numeric id is derived from
+		// the raw id (0 for non-numeric ids), while the exact id is echoed via
+		// the raw id. Decoding first also keeps malformed JSON (e.g. an id of
+		// `12x`) on the Parse Error (-32700) path: only valid JSON with a
+		// disallowed id type (object, array, boolean) or a mistyped member
+		// (e.g. a numeric `method`) is an Invalid Request (-32600). json2
+		// fails both cases, so a generic syntax decode tells them apart.
+		mut body := RequestBody{}
+		if decoded := message.body {
+			body = decoded
+		} else {
+			body = json2.decode[RequestBody](content) or {
+				if _ := json2.decode[json2.Any](content) {
+					// Valid JSON but not a valid Request object.
+					if app.current_request_raw_id != '' && !raw_id_is_valid(app.current_request_raw_id) {
+						app.current_request_raw_id = 'null'
+						app.write_error_response(make_invalid_request_error_response(0, 'Request id must be a string, number, or null'))
+					} else {
+						if app.current_request_raw_id == '' {
+							app.current_request_raw_id = 'null'
+						}
+						app.write_error_response(make_invalid_request_error_response(raw_id_to_int(app.current_request_raw_id), 'Invalid request: ${err.msg()}'))
+					}
+					continue
+				}
+				if logging_is_enabled() {
+					log('Failed to decode JSON request: ${err.msg()}. Content: "${content}"')
+				}
+				app.current_request_raw_id = 'null'
+				app.write_error_response(make_parse_error_response(err.msg()))
+				continue
+			}
+		}
 		// JSON-RPC ids may only be a string, number, or null (an absent raw id).
 		// A present id of any other type (object, array, boolean) is an Invalid
 		// Request: respond with a null id — the id could not be validly
@@ -811,16 +1276,6 @@ fn (mut app App) handle_requests[T](mut reader T) {
 			app.write_error_response(make_invalid_request_error_response(0, 'Request id must be a string, number, or null'))
 			continue
 		}
-		// Decode the body WITHOUT the id field: json2 aborts the whole decode on
-		// a string value in an int field, which would otherwise make every
-		// string-id request undecodable. The numeric id is derived from the raw
-		// id (0 for non-numeric ids), while the exact id is echoed via the raw id.
-		body := json2.decode[RequestBody](content) or {
-			log('Failed to decode JSON request: ${err.msg()}. Content: "${content}"')
-			app.current_request_raw_id = 'null'
-			app.write_error_response(make_parse_error_response(err.msg()))
-			continue
-		}
 		// A message with an id + result/error but no method is a response to a
 		// server-initiated request (progress create, capability registration).
 		// Classify and record it only after the typed decode above validated the
@@ -828,7 +1283,9 @@ fn (mut app App) handle_requests[T](mut reader T) {
 		// capabilities or disappear without a parse error (P0-02).
 		if is_client_response_message(content) {
 			app.note_server_request_response(content)
-			log('Consumed client response to a server-initiated request: ${content}')
+			if logging_is_enabled() {
+				log('Consumed client response to a server-initiated request: ${content}')
+			}
 			continue
 		}
 		lsp_request := Request{
@@ -837,9 +1294,15 @@ fn (mut app App) handle_requests[T](mut reader T) {
 			jsonrpc: body.jsonrpc
 			params:  body.params
 		}
-		log('\n\nRECV (pretty): ${content}')
+		if logging_is_enabled() {
+			log('\n\nRECV (pretty): ${content}')
+		}
 		method := Method.from_string(lsp_request.method)
-		log('method="${method}" request.method="${lsp_request.method}" ${method == .completion}')
+		// log() returns early when logging is off, but the interpolation above
+		// would still run on every request. Skip building the string at all.
+		if logging_is_enabled() {
+			log('method="${method}" request.method="${lsp_request.method}" ${method == .completion}')
+		}
 		// Enforce request/notification direction (P0-03): a message with an id
 		// sent to a notification-only method is an InvalidRequest; a message
 		// without an id sent to a request-only method is dropped rather than
@@ -851,6 +1314,15 @@ fn (mut app App) handle_requests[T](mut reader T) {
 		if !has_id && method_requires_response(method) {
 			log('Dropping notification-shaped message for request-only method ${lsp_request.method}')
 			continue
+		}
+		// Reap finished async line-info workers before deciding cancellation:
+		// a worker that already answered consumed its request, so its
+		// $/cancelRequest entry is dropped here and a later request reusing
+		// the id is not treated as cancelled. The worker itself answers
+		// through a snapshot with private cancellation maps and cannot drop
+		// the session's entry.
+		if app.line_info_cancels.len > 0 {
+			app.purge_finished_line_info()
 		}
 		if method_requires_response(method) && app.request_is_cancelled(lsp_request.id) {
 			app.write_error_response(make_cancelled_error_response(lsp_request.id))
@@ -885,8 +1357,7 @@ fn (mut app App) handle_requests[T](mut reader T) {
 			}
 		}
 		match method {
-			.completion, .signature_help, .definition, .hover, .declaration, .type_definition,
-			.implementation {
+			.completion {
 				// Phase 0 baseline: opt-in per-request timing.
 				started_ms := time.now().unix_milli()
 				resp := app.operation_at_pos(method, lsp_request)
@@ -897,9 +1368,54 @@ fn (mut app App) handle_requests[T](mut reader T) {
 				}
 				app.write_response_or_cancelled(lsp_request.id, resp)
 			}
+			.signature_help, .definition, .hover, .declaration {
+				phased := app.operation_at_pos_indexed(method, lsp_request)
+				if phased.done {
+					app.write_response_or_cancelled(lsp_request.id, phased.resp)
+				} else if app.should_dispatch_async_line_info() {
+					// A completed line-info request taught the session what this
+					// compiler can answer, so later misses run on a worker while
+					// the loop stays responsive. V3 and pooled answers leave
+					// `line_info_mode` at `.unknown`, so they cannot gate this.
+					app.dispatch_async_line_info(method, lsp_request)
+				} else {
+					resp := app.operation_at_pos(method, lsp_request)
+					app.write_response_or_cancelled(lsp_request.id, resp)
+				}
+			}
 			.references {
 				resp := app.find_references(lsp_request)
 				app.write_response_or_cancelled(lsp_request.id, resp)
+			}
+			.type_definition {
+				app.write_response_or_cancelled(lsp_request.id, app.handle_type_definition(lsp_request))
+			}
+			.implementation {
+				app.write_response_or_cancelled(lsp_request.id, app.handle_implementation(lsp_request))
+			}
+			.typehierarchy_prepare {
+				app.write_response_or_cancelled(lsp_request.id, app.handle_prepare_type_hierarchy(lsp_request))
+			}
+			.typehierarchy_supertypes {
+				app.write_response_or_cancelled(lsp_request.id, app.handle_type_hierarchy_supertypes(lsp_request))
+			}
+			.typehierarchy_subtypes {
+				app.write_response_or_cancelled(lsp_request.id, app.handle_type_hierarchy_subtypes(lsp_request))
+			}
+			.completion_resolve {
+				app.write_response_or_cancelled(lsp_request.id, app.handle_completion_resolve(lsp_request))
+			}
+			.workspace_symbol_resolve {
+				app.write_response_or_cancelled(lsp_request.id, app.handle_workspace_symbol_resolve(lsp_request))
+			}
+			.inlay_hint_resolve {
+				app.write_response_or_cancelled(lsp_request.id, app.handle_inlay_hint_resolve(lsp_request))
+			}
+			.inline_completion {
+				app.write_response_or_cancelled(lsp_request.id, app.handle_inline_completion(lsp_request))
+			}
+			.semantic_tokens_delta {
+				app.write_response_or_cancelled(lsp_request.id, app.handle_semantic_tokens_delta(lsp_request))
 			}
 			.rename {
 				resp := app.rename_request(lsp_request) or {
@@ -952,11 +1468,8 @@ fn (mut app App) handle_requests[T](mut reader T) {
 					id:     lsp_request.id
 					result: Capabilities{
 						capabilities: Capability{
-							// NOTE: Placeholder/stub capabilities are intentionally NOT
-							// advertised (P1-07 / Stage 0): on-type formatting (always
-							// empty), file-operation hooks (no-ops), and willSave
-							// (never dispatched). Advertising only working features
-							// gives a better editor experience than broken UI.
+							// On-type formatting remains unadvertised until it can
+							// produce useful edits. File operations are implemented.
 							text_document_sync:                 TextDocumentSyncOptions{
 								open_close:           true
 								change:               2 // Incremental
@@ -968,9 +1481,10 @@ fn (mut app App) handle_requests[T](mut reader T) {
 							}
 							completion_provider:                CompletionProvider{
 								trigger_characters: ['.']
+								resolve_provider:   true
 							}
 							signature_help_provider:            SignatureHelpOptions{
-								trigger_characters: ['(', ',']
+								trigger_characters: ['(', ',', '{']
 							}
 							definition_provider:                true
 							declaration_provider:               true
@@ -983,16 +1497,17 @@ fn (mut app App) handle_requests[T](mut reader T) {
 							}
 							document_formatting_provider:       true
 							document_symbol_provider:           true
-							workspace_symbol_provider:          true
-							inlay_hint_provider:                true
+							workspace_symbol_provider:          ResolveProviderOptions{ resolve_provider: true }
+							inlay_hint_provider:                ResolveProviderOptions{ resolve_provider: true }
 							code_action_provider:               true
 							execute_command_provider:           ExecuteCommandOptions{
-								commands: ['vls.runFile', 'vls.runTests', 'vls.generateTest']
+								commands: ['vls.runFile', 'vls.runTests', 'vls.generateTest',
+									'vls.showReferences', 'vls.showImplementations', 'vls.showFields',
+									'vls.showInheritors', 'vls.showSuperinterfaces']
 							}
-							code_lens_provider:                 CodeLensOptions{}
-							// Inline values are the type the literal on the right of a
-							// `:=` gives the variable; linked editing is the occurrence
-							// set a rename would edit. Neither is a placeholder.
+							code_lens_provider:                 CodeLensOptions{ resolve_provider: true }
+							// A paused debugger receives scoped variable lookups;
+							// linked editing follows the rename occurrence set.
 							inline_value_provider:              true
 							linked_editing_range_provider:      true
 							semantic_tokens_provider:           SemanticTokensOptions{
@@ -1000,14 +1515,16 @@ fn (mut app App) handle_requests[T](mut reader T) {
 									token_types:     semantic_token_types()
 									token_modifiers: semantic_token_modifiers()
 								}
-								full:   true
+								full:   SemanticTokensFullOptions{ delta: true }
 								range:  true
 							}
 							folding_range_provider:             true
 							call_hierarchy_provider:            true
+							type_hierarchy_provider:            true
+							inline_completion_provider:         true
 							document_highlight_provider:        true
 							selection_range_provider:           true
-							// Pull diagnostics: a pull answers for one document, no workspace pull.
+							// Both document and workspace diagnostic pulls are supported.
 							diagnostic_provider:                DiagnosticOptions{
 								inter_file_dependencies: false
 								workspace_diagnostics:   true
@@ -1019,9 +1536,10 @@ fn (mut app App) handle_requests[T](mut reader T) {
 							document_range_formatting_provider: true
 							// Imports link to the module they name, and a URL in a doc
 							// comment is clickable as written.
-							document_link_provider:             true
+							document_link_provider:             DocumentLinkOptions{}
 							position_encoding:                  position_encoding_string(app.position_encoding)
 							workspace:                          WorkspaceCapability{
+								file_operations:   v_file_operations_capability()
 								workspace_folders: WorkspaceFoldersServerCapability{
 									supported:            true
 									change_notifications: true
@@ -1089,7 +1607,11 @@ fn (mut app App) handle_requests[T](mut reader T) {
 			.exit {
 				log('Received exit notification. Terminating.')
 				// A client that exits without shutting down first would otherwise
-				// leave the persistent compilers running.
+				// leave the persistent compilers running. Cancel the checks and
+				// join the line-info workers in the same order as every other
+				// teardown: a worker waiting on the shared program lock cannot
+				// poll its flag until the check holding that lock stops.
+				app.cancel_session_work()
 				app.stop_diagnostics_servers()
 				app.stop_v3_queries()
 				app.stop_index_refresh()
@@ -1170,15 +1692,21 @@ fn (mut app App) handle_requests[T](mut reader T) {
 				app.write_response_or_cancelled(lsp_request.id, resp)
 			}
 			.inline_value {
-				resp := app.handle_inline_value(lsp_request)
+				resp := app.handle_presentation_inline_value(lsp_request)
 				app.write_response_or_cancelled(lsp_request.id, resp)
 			}
 			.linked_editing_range {
 				resp := app.handle_linked_editing_range(lsp_request)
 				app.write_response_or_cancelled(lsp_request.id, resp)
 			}
-			.will_create_files, .will_rename_files, .will_delete_files {
-				// Return null — vls has no pre-operation file mutations to apply.
+			.will_rename_files {
+				app.write_response_or_cancelled(lsp_request.id, app.handle_will_rename_files(lsp_request))
+			}
+			.did_create_files, .did_rename_files, .did_delete_files {
+				app.on_did_file_operations(method, lsp_request)
+			}
+			.will_create_files, .will_delete_files {
+				// Creating and deleting files require no preparatory text edits.
 				app.write_response(Response{
 					id:     lsp_request.id
 					result: 'null'
@@ -1208,23 +1736,94 @@ fn request_content_has_id(content string) bool {
 
 // raw_id_to_int converts a raw JSON id token to an int for internal use. String
 // ids (and absent ids) collapse to 0; the exact id is preserved separately via
-// the raw id and echoed verbatim in responses.
+// the raw id and echoed verbatim in responses. Only canonical integers map to
+// their value: anything else (floats, malformed numbers) collapses to 0 so two
+// different wire ids can never share one internal id through lenient parsing.
 fn raw_id_to_int(raw string) int {
-	if raw == '' || raw.starts_with('"') {
+	if raw == '' || raw == 'null' || raw.starts_with('"') {
 		return 0
 	}
-	return raw.int()
+	if !raw_is_canonical_int(raw) {
+		return 0
+	}
+	return strconv.atoi(raw) or { 0 }
+}
+
+// raw_is_canonical_int reports whether `raw` is an optional `-` followed by one
+// or more ASCII digits and nothing else.
+fn raw_is_canonical_int(raw string) bool {
+	if raw == '' {
+		return false
+	}
+	mut i := 0
+	if raw[0] == `-` {
+		if raw.len == 1 {
+			return false
+		}
+		i = 1
+	}
+	for ; i < raw.len; i++ {
+		if raw[i] < `0` || raw[i] > `9` {
+			return false
+		}
+	}
+	return true
+}
+
+// raw_is_json_number reports whether `raw` has the shape of a JSON number
+// (optional `-`, digits, optional fraction and exponent), so float ids stay
+// valid requests even though they collapse to 0 internally.
+fn raw_is_json_number(raw string) bool {
+	mut i := 0
+	if i < raw.len && raw[i] == `-` {
+		i++
+	}
+	if i >= raw.len {
+		return false
+	}
+	if raw[i] == `0` {
+		i++
+	} else if raw[i] >= `1` && raw[i] <= `9` {
+		for i < raw.len && raw[i] >= `0` && raw[i] <= `9` {
+			i++
+		}
+	} else {
+		return false
+	}
+	if i < raw.len && raw[i] == `.` {
+		i++
+		if i >= raw.len || raw[i] < `0` || raw[i] > `9` {
+			return false
+		}
+		for i < raw.len && raw[i] >= `0` && raw[i] <= `9` {
+			i++
+		}
+	}
+	if i < raw.len && (raw[i] == `e` || raw[i] == `E`) {
+		i++
+		if i < raw.len && (raw[i] == `+` || raw[i] == `-`) {
+			i++
+		}
+		if i >= raw.len || raw[i] < `0` || raw[i] > `9` {
+			return false
+		}
+		for i < raw.len && raw[i] >= `0` && raw[i] <= `9` {
+			i++
+		}
+	}
+	return i == raw.len
 }
 
 // raw_id_is_valid reports whether a raw JSON id token is a legal JSON-RPC id: a
 // string, a number, or null. Objects, arrays, and booleans are rejected. An
 // absent id is represented by an empty token and is handled by the caller.
+// Numbers accept the full JSON number shape so float ids stay valid (they
+// collapse to 0 internally); trailing garbage such as `12x` is rejected.
 fn raw_id_is_valid(raw string) bool {
 	if raw == '' || raw == 'null' || raw[0] == `"` {
 		return true
 	}
-	c := raw[0]
-	return c == `-` || (c >= `0` && c <= `9`)
+	return raw_is_canonical_int(raw) || raw_is_json_number(raw)
 }
 
 // json_is_ws reports whether a byte is JSON insignificant whitespace.
@@ -1462,6 +2061,7 @@ fn is_client_response_message(content string) bool {
 // error (the client rejected registration) or a mismatched id leaves the
 // watcher-less refresh fallback on, since no watcher notifications will arrive.
 fn (mut app App) note_server_request_response(content string) {
+	if app.note_workspace_configuration_response(content) { return }
 	if app.watched_files_registration_id == '' || app.watched_files_active {
 		return
 	}
@@ -1491,6 +2091,11 @@ fn inject_raw_id(encoded string, raw_id string) string {
 	mut val_end := val_start
 	for val_end < encoded.len && encoded[val_end] != `,` && encoded[val_end] != `}` {
 		val_end++
+	}
+	// Numeric ids are the common case and the encoder already wrote them
+	// correctly; avoid concatenating a whole copy of the response for a no-op.
+	if encoded[val_start..val_end] == raw_id {
+		return encoded
 	}
 	return encoded[..val_start] + raw_id + encoded[val_end..]
 }
@@ -1562,13 +2167,31 @@ fn matches_needle_at(s string, i int, needle string) bool {
 	return true
 }
 
+// framed_notification encodes and frames a notification without touching any
+// session or scheduler state. Callers that hold a lock can prepare the bytes
+// first and keep only the socket write inside the critical section.
+fn framed_notification(notification Notification) string {
+	content := json2.encode(notification, escape_unicode: true)
+	header := 'Content-Length: ${content.len}\r\n\r\n'
+	full_message := '${header}${content}'
+	if logging_is_enabled() {
+		log('SEND: ${full_message}')
+	}
+	return full_message
+}
+
 fn (mut app App) write_notification(notification Notification) {
-	app.send_framed(json2.encode(notification, escape_unicode: true))
+	app.write_data(framed_notification(notification))
 }
 
 fn (mut app App) accept_shutdown(id int) {
 	log('Received shutdown request.')
-	app.cancel_all_scheduled_diagnostics()
+	// Line-info workers share the compiler pools stopped below. A worker that
+	// already registered a pool operation can hold the program-copy lock while
+	// pool teardown waits on it, and only this loop can set the flag it polls.
+	// Cancel diagnostics before joining so the check holding that lock stops
+	// first (see cancel_session_work).
+	app.cancel_session_work()
 	app.stop_run_commands()
 	app.stop_diagnostics_servers()
 	app.stop_v3_queries()
@@ -1616,13 +2239,28 @@ fn v_error_to_lsp_diagnostic(e JsonError) LSPDiagnostic {
 	// default to Error
 
 	code, tags := derive_diagnostic_code_and_tags(e.message)
+	agent_code := if e.error_code != '' {
+		e.error_code
+	} else {
+		agent_error_code_for_message(e.message)
+	}
+	diagnostic_code := if agent_code != '' { agent_code } else { code or { '' } }
+	mut diagnostic_code_opt := ?string(none)
+	if diagnostic_code != '' {
+		diagnostic_code_opt = diagnostic_code
+	}
+	mut code_description_opt := ?CodeDescription(none)
+	if e.doc_url != '' {
+		code_description_opt = CodeDescription{ href: e.doc_url }
+	}
 	return LSPDiagnostic{
-		message:  e.message
-		severity: severity
-		source:   'vlang'
-		code:     code
-		tags:     tags
-		range:    LSPRange{
+		message:          e.message
+		severity:         severity
+		source:           'vlang'
+		code:             diagnostic_code_opt
+		code_description: code_description_opt
+		tags:             tags
+		range:            LSPRange{
 			start: Position{
 				line: start_line
 				char: start_char
@@ -1633,6 +2271,34 @@ fn v_error_to_lsp_diagnostic(e JsonError) LSPDiagnostic {
 			}
 		}
 	}
+}
+
+// agent_error_code_for_message maps a V compiler diagnostic message to the stable
+// agent diagnostic code used by the compiler's `-agent-errors` output.
+fn agent_error_code_for_message(message string) string {
+	low := message.to_lower()
+	if low.contains('undefined variable') {
+		return 'E_CHECK_UNDEFINED_VAR'
+	}
+	if low.contains('undefined function') || low.contains('undefined ident') {
+		return 'E_CHECK_UNDEFINED_IDENT'
+	}
+	if low.contains('unknown type') {
+		return 'E_CHECK_UNKNOWN_TYPE'
+	}
+	if low.contains('mismatched types') || low.contains('cannot use') {
+		return 'E_CHECK_TYPE_MISMATCH'
+	}
+	if low.contains('expected') && low.contains('type') {
+		return 'E_PARSER_EXPECTED_TYPE'
+	}
+	if low.contains('expected') {
+		return 'E_PARSER_EXPECTED'
+	}
+	if low.contains('unused') {
+		return 'E_CHECK_UNUSED'
+	}
+	return ''
 }
 
 // derive_diagnostic_code_and_tags maps a V compiler error message to an optional
@@ -1672,6 +2338,11 @@ fn method_requires_response(method Method) bool {
 		.will_delete_files, .on_type_formatting, .diagnostic, .workspace_diagnostic {
 			true
 		}
+		.completion_resolve, .workspace_symbol_resolve, .inlay_hint_resolve,
+		.semantic_tokens_delta, .typehierarchy_prepare, .typehierarchy_supertypes,
+		.typehierarchy_subtypes, .inline_completion {
+			true
+		}
 		else {
 			false
 		}
@@ -1686,7 +2357,7 @@ fn method_is_notification_only(method Method) bool {
 	return match method {
 		.initialized, .did_open, .did_change, .did_close, .did_save, .did_change_watched_files,
 		.workspace_did_change_configuration, .workspace_did_change_workspace_folders, .set_trace,
-		.cancel_request, .will_save {
+		.cancel_request, .will_save, .did_create_files, .did_rename_files, .did_delete_files {
 			true
 		}
 		else {
@@ -1813,6 +2484,9 @@ fn make_internal_error_response(id int, message string) ErrorResponse {
 }
 
 fn validate_request_params(method Method, params_json string) ?string {
+	if error := validate_parity_request_params(method, params_json) {
+		return error
+	}
 	match method {
 		.initialize {
 			params := json2.decode[InitializeParams](params_json) or {
@@ -2028,6 +2702,9 @@ fn validate_request_params(method Method, params_json string) ?string {
 }
 
 fn validate_notification_params(method Method, params_json string) ?string {
+	if error := validate_file_operation_params(method, params_json) {
+		return error
+	}
 	match method {
 		.did_open {
 			params := json2.decode[DidOpenTextDocumentParams](params_json) or {
@@ -2181,6 +2858,10 @@ fn (mut app App) end_progress(token string, message string) {
 // on_initialized handles the initialized notification by registering dynamic
 // file-watcher capabilities with the client.
 fn (mut app App) on_initialized(_ Request) {
+	if !app.did_request_workspace_configuration {
+		app.request_workspace_configuration()
+	}
+	app.ensure_indexed_for_request(app.index_query_dirs())
 	if !app.supports_dynamic_watched_files_registration {
 		log('VLS: client does not support dynamic watched-files registration; skipping watcher registration')
 		return
@@ -2201,6 +2882,9 @@ fn (mut app App) on_initialized(_ Request) {
 						watchers: [
 							FileSystemWatcher{
 								glob_pattern: '**/*.v'
+							},
+							FileSystemWatcher{
+								glob_pattern: '**/*.vsh'
 							},
 						]
 					}
@@ -2261,14 +2945,29 @@ fn (mut app App) consume_cancelled_request(id int, raw_id string) bool {
 // import it — otherwise an importer keyed on its own directory would reuse
 // diagnostics computed against the imported module's old API (P1-06).
 fn (app &App) generation_key(uri string) string {
+	mut cache := map[string]string{}
+	return app.generation_key_cached(uri, mut cache)
+}
+
+// generation_key_cached is the same lookup with an explicit per-notification
+// cache. A watcher batch asks for the same handful of project keys many times;
+// each uncached lookup walks every ancestor directory checking for v.mod, plus
+// a program_root lookup, so the cache removes two stats per ancestor level.
+fn (app &App) generation_key_cached(uri string, mut cache map[string]string) string {
+	if uri in cache {
+		return cache[uri]
+	}
 	path := uri_to_path(uri)
 	root := find_project_root(os.dir(path))
-	if root != '' {
-		return root
+	key := if root != '' {
+		root
+	} else {
+		// Without a v.mod, the project is the program the file belongs to,
+		// whose directory also holds the local modules it imports.
+		app.program_root(path)
 	}
-	// Without a v.mod, the project is the program the file belongs to, whose
-	// directory also holds the local modules it imports.
-	return app.program_root(path)
+	cache[uri] = key
+	return key
 }
 
 // bump_generation records a mutation to `uri`, advancing both the global counter
@@ -2276,8 +2975,13 @@ fn (app &App) generation_key(uri string) string {
 // revision so that editing one file invalidates cached diagnostics for the whole
 // owning project (covering cross-module imports), not every open document (P1-06).
 fn (mut app App) bump_generation(uri string) {
+	app.bump_generation_for_key(app.generation_key(uri))
+}
+
+// bump_generation_for_key advances the same revision when the caller already
+// resolved the project key, as the watcher notification does.
+fn (mut app App) bump_generation_for_key(key string) {
 	app.open_files_generation++
-	key := app.generation_key(uri)
 	app.project_generations[key] = app.project_generations[key] + 1
 }
 

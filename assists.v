@@ -361,9 +361,12 @@ fn (mut app App) struct_declared_fields(uri string, content string, type_name st
 		return []StructDeclaredField{}
 	}
 	app.ensure_dir_shallow_indexed(dir)
+	lex_dir := lexical_index_path(dir)
 	normalized_dir := normalized_index_path(dir)
 	for open_uri, _ in app.open_files {
-		if normalized_index_path(os.dir(uri_to_path(open_uri))) == normalized_dir {
+		// Lexical first: no real_path per open file on the hot path.
+		// The canonical fallback only runs for symlink/case aliases.
+		if same_index_dir(os.dir(uri_to_path(open_uri)), lex_dir, normalized_dir) {
 			app.reindex_uri(open_uri)
 		}
 	}
@@ -380,9 +383,17 @@ fn (mut app App) struct_declared_fields(uri string, content string, type_name st
 	indexed_uris.sort()
 	for indexed_uri in indexed_uris {
 		entry := app.symbol_index[indexed_uri] or { continue }
-		if normalized_index_path(os.dir(uri_to_path(indexed_uri))) != normalized_dir
-			|| os.file_name(uri_to_path(indexed_uri)) !in active_names
-			|| entry.module_name != expected_module {
+		// Cheapest filters first: module match is pure memory, filename is
+		// one map lookup. The directory check only canonicalizes when the
+		// lexical comparison disagrees (symlink/case aliases).
+		if entry.module_name != expected_module {
+			continue
+		}
+		indexed_path := uri_to_path(indexed_uri)
+		if os.file_name(indexed_path) !in active_names {
+			continue
+		}
+		if !same_index_dir(os.dir(indexed_path), lex_dir, normalized_dir) {
 			continue
 		}
 		source := app.index_source_for(indexed_uri) or { continue }
@@ -391,8 +402,7 @@ fn (mut app App) struct_declared_fields(uri string, content string, type_name st
 			if symbol.kind != sym_kind_struct || normalize_receiver_type(symbol.name) != short_name {
 				continue
 			}
-			if symbol.range.start.line >= 0 && symbol.range.start.line < entry.conditional_lines.len
-				&& entry.conditional_lines[symbol.range.start.line] {
+			if entry.condition_at(symbol.range.start.line) != .none {
 				continue
 			}
 			if require_public && !source_declaration_is_public(indexed_uri, symbol, app) {
@@ -645,6 +655,17 @@ fn masked_v_code(content string) string {
 			i += 2
 			continue
 		}
+		// Lifetime annotations are type syntax; do not mask them as strings.
+		if c == `'` {
+			_, life_end := lifetime_at(content, i, previous_nonspace_byte(content, i))
+			if life_end > i {
+				for k in i .. life_end {
+					out << content[k]
+				}
+				i = life_end
+				continue
+			}
+		}
 		if c == `"` || c == `'` || c == 96 {
 			quote = c
 			raw_string = c == 96
@@ -792,6 +813,19 @@ fn (mut s AssistExprScan) parse_primary(level int) bool {
 		}
 		s.pos++
 		return true
+	}
+	// A lifetime annotation is type syntax, not a string opener. The mask
+	// keeps it visible (so indexing sees it) with its code context intact,
+	// so the shared check recognises it here too: stepping over the name as
+	// a neutral leaf keeps `read['a](x)` a pure call instead of refusing it
+	// or consuming across it as a string. The name is not recorded as a
+	// receiver: a lifetime is never a local binding the assist must verify.
+	if c == `'` {
+		_, life_end := lifetime_at(s.masked, s.pos, previous_nonspace_byte(s.masked, s.pos))
+		if life_end > s.pos {
+			s.pos = life_end
+			return true
+		}
 	}
 	if c == `'` || c == `"` || c == 96 {
 		return s.parse_string(c)
@@ -1497,6 +1531,15 @@ fn assist_comment_offset(text string) int {
 			}
 			i++
 			continue
+		}
+		if c == `'` {
+			// A lifetime annotation is type syntax, not a string opener:
+			// skipping `'a` as a string would swallow the `//` after it.
+			_, life_end := lifetime_at(text, i, previous_nonspace_byte(text, i))
+			if life_end > i {
+				i = life_end
+				continue
+			}
 		}
 		if c == `"` || c == `'` || c == 96 {
 			quote = c
